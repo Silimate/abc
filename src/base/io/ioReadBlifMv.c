@@ -782,6 +782,9 @@ static void Io_MvReadPreparse( Io_MvMan_t * p )
         // parse directives
         if ( *(pCur-1) != '.' )
             continue;
+        // Silimate: write_blif appends the node retention map after .end
+        if ( !strncmp(pCur, "node_retention_", 15) )
+            continue;
         if ( p->pLatest == NULL && strncmp(pCur, "model", 5) && strncmp(pCur, "end", 3) && strncmp(pCur, "exdc", 4) )
         {
             sprintf( p->sError, "Line %d: Directive outside a model.", Io_MvGetLine(p, pCur) );
