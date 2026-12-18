@@ -3200,6 +3200,7 @@ static void Cec_SuperSchedule( Cec_SuperMan_t * p )
     if ( fPhase ) Cec_SuperEnqueue( p, SUPER_PHASE_SCORR, 0 );
     Cec_SuperEnqueue( p, fMulti ? SUPER_SCORR4 : SUPER_GLA_PDR2, 0 );
     Cec_SuperEnqueue( p, SUPER_RAR, 0 );
+    Cec_SuperEnqueue( p, SUPER_PDR_CLASSIC, 0 ); // Silimate: the PDR2 engines are removed, so PDR starts early
     Cec_SuperEnqueue( p, SUPER_PDR2_QUICK, 0 );
     Cec_SuperEnqueue( p, SUPER_BMC3_CADICAL, 0 );
     Cec_SuperEnqueue( p, SUPER_KIND, 0 );
