@@ -44,6 +44,14 @@ int64_t ccadical_active (CCaDiCaL *);
 int64_t ccadical_irredundant (CCaDiCaL *);
 int ccadical_fixed (CCaDiCaL *, int lit);
 int ccadical_trace_proof (CCaDiCaL *, FILE *, const char *);
+
+// Positive resolution hints and single-clause UNSAT conclusions. Arrays
+// are borrowed for the duration of a callback. The solver owns the tracer.
+enum { CCADICAL_ORIGINAL, CCADICAL_DERIVED, CCADICAL_ASSUMPTION,
+       CCADICAL_CONCLUSION, CCADICAL_UNSUPPORTED };
+typedef void (*ccadical_proof_event) (void *, int kind, int64_t id,
+                                      size_t, const int *, size_t, const int64_t *);
+void ccadical_connect_proof (CCaDiCaL *, void *, ccadical_proof_event);
 void ccadical_close_proof (CCaDiCaL *);
 void ccadical_conclude (CCaDiCaL *);
 void ccadical_terminate (CCaDiCaL *);
@@ -51,6 +59,7 @@ void ccadical_freeze (CCaDiCaL *, int lit);
 int ccadical_frozen (CCaDiCaL *, int lit);
 void ccadical_melt (CCaDiCaL *, int lit);
 int ccadical_simplify (CCaDiCaL *);
+int ccadical_simplify_rounds (CCaDiCaL *, int rounds);
 int ccadical_vars (CCaDiCaL *);
 int ccadical_declare_more_variables (CCaDiCaL *, int number_of_vars);
 int ccadical_declare_one_more_variable (CCaDiCaL *);
@@ -62,6 +71,7 @@ void ccadical_unphase (CCaDiCaL *wrapper, int lit);
 void ccadical_resize(CCaDiCaL *, int min_max_var);
 int ccadical_is_inconsistent(CCaDiCaL *);
 int ccadical_clauses(CCaDiCaL *);
+int64_t ccadical_live_clauses(CCaDiCaL *);
 int ccadical_conflicts(CCaDiCaL *);
 int ccadical_learned(CCaDiCaL *);
 

@@ -47,6 +47,13 @@ jobs:
         ABC=./abc bash test/box_choices.sh
         ABC=./abc bash test/sprove_scorr_stop.sh
         ABC=./abc bash test/sprove_const_po.sh
+        ABC=./abc bash test/pdr2_removed.sh
+
+    - name: Test Mapping Regression
+      run: |
+        test/mf_maprefs_overflow.sh
+        test/sopb_shared_leaf.sh
+        test/lutresyn.sh
 
     - name: Build Library
       run: |

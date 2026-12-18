@@ -72,12 +72,11 @@ void Sn_ForgetGiaDescriptor( struct Abc_Frame_t_ * pAbc );
 // convention, independent of how SystemVerilog writes ranges and concatenations.
 // Importers and writers must translate between the two conventions.
 //
-// All normal operators have one output, represented by the operator object
-// itself. A single-output module inst is represented the same way. A
-// multi-output module inst is immediately followed by one SN_FAN object
-// per output in the referenced module's natural SN_PO order. Every SN_FAN has
-// the inst as its sole fanin and stores nothing else; the invariant
-// fan_id == inst_id + 1 + output_index makes the output index derived.
+// Single-output operators and instances represent their own output. Multi-output
+// instances, library gates, and SN_FA have zero structural width and are followed
+// immediately by one SN_FAN per output. FANs have their owner as their sole fanin;
+// fan_id == owner_id + 1 + output_index. Instance/gate outputs follow port order;
+// SN_FA outputs are sum then unshifted carry, both unsigned words.
 //
 // UINT32_MAX denotes an illegal, unused, or not-yet-connected fanin. This lets
 // builders allocate objects before all dependencies have been translated.
@@ -112,6 +111,9 @@ void Sn_ForgetGiaDescriptor( struct Abc_Frame_t_ * pAbc );
 // black-box PO has SN_INVALID_ID as its sole fanin, denoting an unimplemented
 // boundary value rather than an ordinary undriven net or a zero constant. An
 // inout port is represented by same-named PI and PO objects.
+// A SN_MODULE_PRIMITIVE retains a real leaf behavioral body. Technology-preserving
+// collapse and mapping keep it intact; ordinary collapse may expand it for
+// proof. This flag alone does not authorize a physical library substitution.
 
 #define SN_INVALID_ID UINT32_MAX
 
@@ -124,10 +126,11 @@ typedef uint16_t sn_fanin_count_t;
 typedef enum sn_module_flag_t
 {
     SN_MODULE_NO_FLAGS = 0,
-    SN_MODULE_BLACKBOX = 1u << 0
+    SN_MODULE_BLACKBOX = 1u << 0,
+    SN_MODULE_PRIMITIVE = 1u << 1
 } sn_module_flag_t;
 
-#define SN_MODULE_ALL_FLAGS ((uint32_t)SN_MODULE_BLACKBOX)
+#define SN_MODULE_ALL_FLAGS ((uint32_t)SN_MODULE_BLACKBOX | (uint32_t)SN_MODULE_PRIMITIVE)
 
 // A C-style generic vector. Cap and size are measured in elements.
 // Access macros take the element type explicitly, for example:
@@ -330,6 +333,11 @@ enum sn_obj_type_enum
     // designs without a library remain single-output.
     SN_GATE,
 
+    // Vector full adder (3:2 compressor). Structural width zero, three
+    // equal-width unsigned inputs, and adjacent unsigned FANs: sum, carry.
+    // Carry is unshifted: A+B+C = sum + (carry << 1).
+    SN_FA,
+
     SN_OBJ_TYPE_COUNT
 };
 
@@ -408,7 +416,7 @@ enum
 static inline uint32_t sn_slice_pack(int32_t left_index, bool descending)
 {
     assert(left_index >= 0 && left_index <= INT32_MAX / 2);
-    return ((uint32_t)left_index << 1) | (descending ? SN_SLICE_DESCENDING : 0u);
+    return ((uint32_t)left_index << 1) | (descending ? (uint32_t)SN_SLICE_DESCENDING : 0u);
 }
 
 static inline int32_t sn_slice_unpack_left(uint32_t data)
@@ -546,6 +554,20 @@ typedef struct sn_module_t
 } sn_module_t;
 
 
+// Optional placement observer. Kept out of the serialized SN representation.
+// Each installed observer supplies all six callbacks. Copies may omit derived
+// caches. Remap is called before the source is destroyed;
+// its old->new map is authoritative (many-to-one is permitted).
+typedef struct sn_place_hooks_t {
+    void (*destroy)(void *);
+    void *(*clone)(const void *);
+    void (*touch)(void *, sn_module_id_t);
+    void (*remap)(void *, const sn_module_t *, const sn_module_t *, sn_module_id_t);
+    void (*swap)(void *, sn_module_id_t, sn_module_id_t);
+    void (*truncate)(void *, size_t);
+    const void *api; // Operation table owned and interpreted by the attachment provider.
+} sn_place_hooks_t;
+
 struct sn_design_t
 {
     // sn_module_t* entries indexed by sn_module_id_t.
@@ -565,7 +587,17 @@ struct sn_design_t
     sn_vec_t const_buckets;
     // Shared parsed library; gate IDs are zero-based parser cell indices.
     sn_library_t* library;
+    void *placement;
+    const sn_place_hooks_t *placement_hooks;
 };
+
+// For rebuilds that have an explicit source copy map. Unmapped replacements
+// are invalidated instead of guessing identity from recycled object IDs.
+static inline void sn_place_notify_remap(sn_design_t *d, const sn_module_t *old,
+                                         const sn_module_t *new_module, sn_module_id_t destination)
+{
+    if (d->placement) d->placement_hooks->remap(d->placement, old, new_module, destination);
+}
 
 // Memory accounting distinguishes populated payload bytes from reserved heap
 // cap. Allocated bytes are the bytes requested from malloc/realloc; they
@@ -948,6 +980,7 @@ static inline void sn_design_destroy(sn_design_t* design)
 {
     if (!design)
         return;
+    if (design->placement) design->placement_hooks->destroy(design->placement);
     for (size_t i = 0; i < design->modules.size; i++)
     {
         sn_module_t* module = sn_vec_at(sn_module_t*, &design->modules, i);
@@ -973,6 +1006,7 @@ static inline sn_module_id_t sn_design_add_module_name_id(sn_design_t* design, s
     assert(module);
     sn_module_init(module, design, id, name);
     *sn_vec_push(sn_module_t*, &design->modules) = module;
+    if (design->placement) design->placement_hooks->touch(design->placement, id);
     return id;
 }
 
@@ -1028,6 +1062,33 @@ static inline void sn_module_set_blackbox(sn_module_t* module, bool blackbox)
         module->flags &= ~((uint32_t)SN_MODULE_BLACKBOX);
 }
 
+// Copy storage without renumbering objects. Both modules must use the same
+// design-wide name and constant IDs; the target keeps its own identity.
+static inline void sn_module_dup_contents(sn_module_t* new_module, const sn_module_t* old_module)
+{
+    new_module->flags = old_module->flags;
+    new_module->fanouts_valid = old_module->fanouts_valid;
+    new_module->interface_locked = old_module->interface_locked;
+    new_module->copy_module = old_module->copy_module;
+#define SN_DUP_MODULE_VECTOR(type, field) sn_vec_dup(type, &new_module->field, &old_module->field)
+    SN_DUP_MODULE_VECTOR(sn_obj_type_t, obj_types);
+    SN_DUP_MODULE_VECTOR(uint32_t, width_signed);
+    SN_DUP_MODULE_VECTOR(sn_fanin_count_t, fanin_counts);
+    SN_DUP_MODULE_VECTOR(uint32_t, fanin_offsets);
+    SN_DUP_MODULE_VECTOR(uint32_t, obj_data);
+    SN_DUP_MODULE_VECTOR(uint32_t, name_ids);
+    SN_DUP_MODULE_VECTOR(sn_obj_id_t, fanins);
+    for (uint32_t type = 0; type < SN_OBJ_TYPE_COUNT; type++)
+        sn_vec_dup(sn_obj_id_t, &new_module->type_objects[type], &old_module->type_objects[type]);
+    SN_DUP_MODULE_VECTOR(sn_source_record_t, source_records);
+    SN_DUP_MODULE_VECTOR(sn_attribute_record_t, attribute_records);
+    SN_DUP_MODULE_VECTOR(uint32_t, fanout_counts);
+    SN_DUP_MODULE_VECTOR(uint32_t, fanout_offsets);
+    SN_DUP_MODULE_VECTOR(sn_obj_id_t, fanouts);
+    SN_DUP_MODULE_VECTOR(sn_obj_id_t, copy_ids);
+#undef SN_DUP_MODULE_VECTOR
+}
+
 // Deep-copy semantic state, including payload IDs. The derived constant hash buckets are left
 // empty and rebuilt lazily, matching binary roundtrip behavior. Fanout caches and optional object-copy maps are
 // preserved because callers may intentionally retain them between transformations.
@@ -1050,27 +1111,12 @@ static inline sn_design_t* sn_design_dup(const sn_design_t* source)
         sn_module_id_t new_id = sn_design_add_module(target, sn_name_get(&source->names, old_module->name));
         assert(new_id == module_id);
         sn_module_t* new_module = sn_design_get_module(target, new_id);
-        new_module->flags = old_module->flags;
-        new_module->fanouts_valid = old_module->fanouts_valid;
-        new_module->interface_locked = old_module->interface_locked;
-        new_module->copy_module = old_module->copy_module;
-#define SN_DUP_MODULE_VECTOR(type, field) sn_vec_dup(type, &new_module->field, &old_module->field)
-        SN_DUP_MODULE_VECTOR(sn_obj_type_t, obj_types);
-        SN_DUP_MODULE_VECTOR(uint32_t, width_signed);
-        SN_DUP_MODULE_VECTOR(sn_fanin_count_t, fanin_counts);
-        SN_DUP_MODULE_VECTOR(uint32_t, fanin_offsets);
-        SN_DUP_MODULE_VECTOR(uint32_t, obj_data);
-        SN_DUP_MODULE_VECTOR(uint32_t, name_ids);
-        SN_DUP_MODULE_VECTOR(sn_obj_id_t, fanins);
-        for (uint32_t type = 0; type < SN_OBJ_TYPE_COUNT; type++)
-            sn_vec_dup(sn_obj_id_t, &new_module->type_objects[type], &old_module->type_objects[type]);
-        SN_DUP_MODULE_VECTOR(sn_source_record_t, source_records);
-        SN_DUP_MODULE_VECTOR(sn_attribute_record_t, attribute_records);
-        SN_DUP_MODULE_VECTOR(uint32_t, fanout_counts);
-        SN_DUP_MODULE_VECTOR(uint32_t, fanout_offsets);
-        SN_DUP_MODULE_VECTOR(sn_obj_id_t, fanouts);
-        SN_DUP_MODULE_VECTOR(sn_obj_id_t, copy_ids);
-#undef SN_DUP_MODULE_VECTOR
+        sn_module_dup_contents(new_module, old_module);
+    }
+    if (source->placement) {
+        target->placement_hooks = source->placement_hooks;
+        target->placement = source->placement_hooks->clone(source->placement);
+        if (!target->placement) { sn_design_destroy(target); return NULL; }
     }
     return target;
 }
@@ -1132,6 +1178,7 @@ static inline void sn_obj_set_data(sn_module_t* module, sn_obj_id_t object, sn_o
     assert(object < module->obj_data.size);
     assert(!sn_obj_type_has_dense_index(sn_obj_type(module, object)));
     sn_vec_at(uint32_t, &module->obj_data, object) = data;
+    if (module->design->placement) module->design->placement_hooks->touch(module->design->placement, module->id);
 }
 
 static inline sn_name_id_t sn_obj_name_id(const sn_module_t* module, sn_obj_id_t object)
@@ -1172,6 +1219,7 @@ static inline void sn_module_add_attribute_record(sn_module_t* module, sn_obj_id
 static inline void sn_module_invalidate_fanouts(sn_module_t* module)
 {
     assert(module);
+    if (module->design->placement) module->design->placement_hooks->touch(module->design->placement, module->id);
     module->fanouts_valid = false;
     module->fanout_counts.size = 0;
     module->fanout_offsets.size = 0;
@@ -1422,6 +1470,28 @@ static inline uint32_t sn_gate_output_count(const sn_module_t* module, sn_obj_id
 {
     assert(sn_obj_type(module, gate) == SN_GATE);
     return module->design->library ? sn_library_port_count(module->design->library, sn_obj_gate_id(module, gate), SN_LIB_OUTPUT) : 1;
+}
+
+static inline bool sn_obj_type_has_outputs(sn_obj_type_t type)
+{
+    return type == SN_INST || type == SN_GATE || type == SN_FA;
+}
+
+static inline sn_obj_id_t sn_module_add_fa(sn_module_t* module, sn_obj_id_t a,
+                                            sn_obj_id_t b, sn_obj_id_t c, const char* name)
+{
+    uint32_t width = sn_obj_width(module, a);
+    assert(width && sn_obj_width(module, b) == width && sn_obj_width(module, c) == width);
+    assert(!sn_obj_is_signed(module, a) && !sn_obj_is_signed(module, b) && !sn_obj_is_signed(module, c));
+    sn_obj_id_t owner = sn_module_add_named_obj(module, SN_FA, 0, false, 3, name);
+    sn_obj_connect(module, owner, 0, a);
+    sn_obj_connect(module, owner, 1, b);
+    sn_obj_connect(module, owner, 2, c);
+    for (uint32_t i = 0; i < 2; ++i) {
+        sn_obj_id_t fan = sn_module_add_named_obj(module, SN_FAN, width, false, 1, NULL);
+        sn_obj_connect(module, fan, 0, owner);
+    }
+    return owner;
 }
 
 static inline sn_obj_id_t sn_module_add_library_gate(sn_module_t* module, uint32_t gate_id,
@@ -2126,7 +2196,7 @@ static inline sn_obj_id_t sn_fan_owner(const sn_module_t* module, sn_obj_id_t fa
     assert(sn_obj_fanin_count(module, fan) == 1);
     sn_obj_id_t inst = sn_obj_fanin(module, fan, 0);
     assert(inst < fan);
-    assert(sn_obj_type(module, inst) == SN_INST || sn_obj_type(module, inst) == SN_GATE);
+    assert(sn_obj_type_has_outputs(sn_obj_type(module, inst)));
     return inst;
 }
 
@@ -2139,6 +2209,7 @@ static inline sn_obj_id_t sn_fan_inst_id(const sn_module_t* module, sn_obj_id_t 
 
 static inline uint32_t sn_owner_output_count(const sn_module_t* module, sn_obj_id_t owner)
 {
+    if (sn_obj_type(module, owner) == SN_FA) return 2;
     return sn_obj_type(module, owner) == SN_GATE ? sn_gate_output_count(module, owner) :
         sn_design_module_output_count(module->design, sn_inst_module_id(module, owner));
 }
@@ -2426,7 +2497,7 @@ static inline void sn_module_topo_visit(sn_topo_context_t* context, sn_obj_id_t 
         if (pushed)
             continue;
 
-        if (type == SN_INST || type == SN_GATE)
+        if (sn_obj_type_has_outputs(type))
         {
             *sn_vec_push(sn_obj_id_t, context->order) = object;
             context->marks[object] = SN_TOPO_DONE;
@@ -2591,7 +2662,7 @@ static inline bool sn_module_is_topo(const sn_module_t* module)
                 return false;
         }
 
-        if (type == SN_INST || type == SN_GATE)
+        if (sn_obj_type_has_outputs(type))
         {
             uint32_t child_outputs = sn_owner_output_count(module, object);
             if (child_outputs > 1)
@@ -2663,30 +2734,57 @@ static inline void sn_design_invalidate_copies_to_module(sn_design_t* design, sn
     sn_design_invalidate_copies_to_module_except(design, module_id, NULL);
 }
 
+// Install a prepared definition at a stable ID while the original is available
+// to the observer. The caller owns any append-only slot used for the replacement.
+static inline void sn_design_replace_module(sn_design_t* design, sn_module_id_t id,
+                                            sn_module_t* replacement)
+{
+    sn_module_t* old = sn_design_get_module(design, id);
+    assert(replacement && replacement != old && replacement->design == design);
+    sn_place_notify_remap(design, old, replacement, id);
+    sn_design_invalidate_copies_to_module(design, id);
+    if (replacement->id != id)
+        sn_design_invalidate_copies_to_module(design, replacement->id);
+    replacement->id = id;
+    replacement->name = old->name;
+    replacement->interface_locked = old->interface_locked;
+    sn_vec_at(sn_module_t*, &design->modules, id) = replacement;
+    sn_module_destroy(old);
+    free(old);
+}
+
 // Install an append-only replacement at a stable definition ID. Callers must
 // preserve its port interface; parent instances keep their existing references.
-// Derived copy maps into either replaced storage or the temporary ID are stale.
 static inline void sn_design_replace_appended_module(sn_design_t* design, sn_module_id_t module,
                                                        sn_name_id_t name, sn_module_id_t temporary)
 {
-    sn_module_t* old_module;
-    sn_module_t* new_module;
-    bool interface_locked;
-    assert(design && module < design->modules.size);
-    old_module = sn_design_get_module(design, module);
-    assert(old_module->name == name);
-    assert(temporary + 1 == design->modules.size && temporary != module);
-    new_module = sn_design_get_module(design, temporary);
-    interface_locked = old_module->interface_locked;
-    sn_design_invalidate_copies_to_module(design, module);
-    sn_design_invalidate_copies_to_module(design, temporary);
-    sn_module_destroy(old_module);
-    free(old_module);
-    new_module->id = module;
-    new_module->name = name;
-    new_module->interface_locked = interface_locked;
-    sn_vec_at(sn_module_t*, &design->modules, module) = new_module;
+    assert(sn_design_get_module(design, module)->name == name && temporary + 1 == design->modules.size && temporary != module);
+    (void)name;
+    sn_design_replace_module(design, module, sn_design_get_module(design, temporary));
     design->modules.size--;
+}
+
+// Relabel module identities, including every instance reference and observer.
+// Keep this operation together: reusing a numeric ID is not object correspondence.
+static inline void sn_design_swap_modules(sn_design_t *d, sn_module_id_t a, sn_module_id_t b)
+{
+    assert(a < d->modules.size && b < d->modules.size);
+    if (a == b) return;
+    sn_module_t *ma = sn_design_get_module(d, a), *mb = sn_design_get_module(d, b);
+    sn_design_invalidate_copies_to_module(d, a);
+    sn_design_invalidate_copies_to_module(d, b);
+    if (d->placement) d->placement_hooks->swap(d->placement, a, b);
+    ma->id = b; mb->id = a;
+    sn_vec_at(sn_module_t *, &d->modules, a) = mb;
+    sn_vec_at(sn_module_t *, &d->modules, b) = ma;
+    for (size_t i = 0; i < d->modules.size; ++i) {
+        sn_module_t *m = sn_design_get_module(d, (sn_module_id_t)i);
+        for (size_t j = 0; j < m->type_objects[SN_INST].size; ++j) {
+            sn_obj_id_t inst = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_INST], j);
+            sn_module_id_t child = sn_inst_module_id(m, inst);
+            if (child == a || child == b) sn_obj_set_data(m, inst, child == a ? b : a);
+        }
+    }
 }
 
 // Duplicates a module in topological order within the same design. Object
@@ -2774,10 +2872,10 @@ static inline void sn_module_dup_obj_metadata(sn_module_t* target, sn_obj_id_t n
     sn_module_dup_obj_annotations(target, new_object, source, old_object);
 }
 
-// Whole-module reordering already has a complete object map. Traverse sparse
-// annotations once, not once per object (quadratic for mapped designs with one
-// correspondence record per flop). Module-level records were copied separately.
-static inline void sn_module_dup_all_obj_annotations(sn_module_t* target, const sn_module_t* source)
+// Traverse sparse annotations once using the complete object map. Only filtered
+// duplication may omit explicitly removed objects. Module records are copied separately.
+static inline void sn_module_dup_all_obj_annotations_filtered(sn_module_t* target, const sn_module_t* source,
+                                                               const uint8_t* remove)
 {
     assert(target != source && target->design == source->design);
     assert(source->copy_ids.size == source->obj_types.size);
@@ -2785,6 +2883,7 @@ static inline void sn_module_dup_all_obj_annotations(sn_module_t* target, const 
     {
         sn_source_record_t record = sn_vec_at(sn_source_record_t, &source->source_records, i);
         if (record.object == SN_INVALID_ID) continue;
+        if (remove && remove[record.object]) continue;
         record.object = sn_vec_at(sn_obj_id_t, &source->copy_ids, record.object);
         assert(record.object != SN_INVALID_ID);
         *sn_vec_push(sn_source_record_t, &target->source_records) = record;
@@ -2793,10 +2892,16 @@ static inline void sn_module_dup_all_obj_annotations(sn_module_t* target, const 
     {
         sn_attribute_record_t record = sn_vec_at(sn_attribute_record_t, &source->attribute_records, i);
         if (record.object == SN_INVALID_ID) continue;
+        if (remove && remove[record.object]) continue;
         record.object = sn_vec_at(sn_obj_id_t, &source->copy_ids, record.object);
         assert(record.object != SN_INVALID_ID);
         *sn_vec_push(sn_attribute_record_t, &target->attribute_records) = record;
     }
+}
+
+static inline void sn_module_dup_all_obj_annotations(sn_module_t* target, const sn_module_t* source)
+{
+    sn_module_dup_all_obj_annotations_filtered(target, source, NULL);
 }
 
 static inline sn_module_id_t sn_design_dup_module_topo(sn_design_t* design, sn_module_id_t source_module_id,
@@ -2924,6 +3029,7 @@ static inline void sn_design_reorder_module_topo(sn_design_t* design, sn_module_
     assert(reordered_id == old_module_count);
     sn_module_t* reordered = sn_design_get_module(design, reordered_id);
     sn_name_id_t temporary_name_id = reordered->name;
+    sn_place_notify_remap(design, source, reordered, module_id);
 
     sn_design_invalidate_copies_to_module(design, module_id);
     sn_module_destroy(source);
@@ -3217,7 +3323,7 @@ static inline void sn_module_clean_topo_visit(sn_clean_topo_context_t* context, 
         }
         if (pushed)
             continue;
-        if (type == SN_INST || type == SN_GATE)
+        if (sn_obj_type_has_outputs(type))
         {
             *sn_vec_push(sn_obj_id_t, context->order) = object;
             context->marks[object] = SN_TOPO_DONE;
@@ -3423,6 +3529,7 @@ static inline void sn_design_cleanup_module_topo(sn_design_t* design, sn_module_
     sn_module_id_t clean_id = sn_design_dup_module_clean_topo(design, module_id, temporary_name);
     sn_module_t* clean = sn_design_get_module(design, clean_id);
     sn_name_id_t temporary_name_id = clean->name;
+    sn_place_notify_remap(design, source, clean, module_id);
     sn_design_invalidate_copies_to_module(design, module_id);
     sn_module_destroy(source);
     free(source);
@@ -3441,7 +3548,109 @@ typedef struct sn_collapse_context_t
     sn_module_t* target;
     uint8_t* active_modules;
     bool preserve_technology_primitives;
+    const unsigned char* keep_modules;
+    void (*qualify_object)(sn_module_t*, sn_obj_id_t, size_t, const char*, const char*);
+    sn_vec_t* component_names;
+    sn_vec_t* name_prefixes;
 } sn_collapse_context_t;
+
+typedef struct sn_collapse_name_t
+{
+    sn_name_id_t name;
+    sn_obj_id_t object;
+    size_t prefix;
+} sn_collapse_name_t;
+
+/**Function*************************************************************
+
+  Synopsis    [Records physical owner identity without interning new names.]
+
+***********************************************************************/
+static inline void sn_collapse_record_name(sn_collapse_context_t* context, sn_obj_id_t object, size_t prefix)
+{
+    sn_collapse_name_t* record;
+    sn_obj_type_t type;
+    sn_name_id_t name;
+    if (!context->component_names) return;
+    type = sn_obj_type(context->target, object);
+    name = sn_obj_name_id(context->target, object);
+    if ((type != SN_GATE && type != SN_INST) || name == SN_INVALID_ID)
+        return;
+    record = sn_vec_push(sn_collapse_name_t, context->component_names);
+    record->name = name;
+    record->object = object;
+    record->prefix = prefix;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Orders copied component names with a stable object tie-break.]
+
+***********************************************************************/
+static inline int sn_collapse_name_compare(const void* left, const void* right)
+{
+    const sn_collapse_name_t* a = (const sn_collapse_name_t*)left;
+    const sn_collapse_name_t* b = (const sn_collapse_name_t*)right;
+    if (a->name != b->name) return a->name < b->name ? -1 : 1;
+    return a->object < b->object ? -1 : a->object != b->object;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Qualifies colliding promoted owners, preserving all unique names.]
+
+***********************************************************************/
+static inline void sn_collapse_resolve_names(sn_collapse_context_t* context)
+{
+    sn_vec_t* names = context->component_names;
+    sn_module_t* module = context->target;
+    sn_collapse_name_t* records;
+    sn_name_mgr_t used;
+    size_t i, j, k;
+    bool collision = false;
+    if (names->size < 2) return;
+    records = sn_vec_data(sn_collapse_name_t, names);
+    qsort(records, names->size, sizeof(*records), sn_collapse_name_compare);
+    for (i = 1; i < names->size; ++i)
+        if (records[i-1].name == records[i].name) collision = true;
+    if (!collision) return;
+    sn_name_mgr_init(&used);
+    // Reserve every original owner spelling, including names of later groups.
+    for (i = 0; i < names->size; ++i)
+        sn_name_intern(&used, sn_name_get(&module->design->names, records[i].name));
+    for (i = 0; i < names->size; i = j)
+    {
+        for (j = i + 1; j < names->size && records[j].name == records[i].name; ++j) {}
+        if (j == i + 1) continue;
+        for (k = i; k < j; ++k)
+        {
+            const char* prefix = sn_vec_data(char, context->name_prefixes) + records[k].prefix;
+            const char* leaf = sn_name_get(&module->design->names, records[k].name);
+            size_t length;
+            char* full;
+            unsigned suffix = 0;
+            // Root names and pre-existing root duplicates are not a flattening edit.
+            if (!*prefix) continue;
+            assert(strlen(leaf) <= SIZE_MAX - 32);
+            assert(strlen(prefix) <= SIZE_MAX - strlen(leaf) - 32);
+            length = strlen(prefix) + strlen(leaf);
+            full = (char*)malloc(length + 32);
+            assert(full);
+            strcpy(full, prefix);
+            strcat(full, leaf);
+            // A literal owner may already use the natural qualified spelling.
+            while (sn_name_find(&used, full) != SN_INVALID_ID)
+            {
+                assert(suffix != UINT32_MAX);
+                snprintf(full + length, 32, "__sn%u", ++suffix);
+            }
+            sn_name_intern(&used, full);
+            sn_vec_at(sn_name_id_t, &module->name_ids, records[k].object) = sn_name_intern(&module->design->names, full);
+            free(full);
+        }
+    }
+    sn_name_mgr_destroy(&used);
+}
 
 // Qualify copied logical-state identities when moving objects out of a child
 // occurrence. Apply only to the just-copied records, not all earlier instances.
@@ -3522,6 +3731,8 @@ static inline bool sn_module_is_technology_primitive(const sn_module_t* module)
     assert(module);
     if (sn_module_is_blackbox(module))
         return true;
+    if (module->flags & SN_MODULE_PRIMITIVE)
+        return true;
     const char* name = sn_name_get(&module->design->names, module->name);
     return strncmp(name, "__sn_RAM", 8) == 0 || strncmp(name, "__sn_URAM", 9) == 0 ||
            strncmp(name, "__sn_DSP", 8) == 0 || strncmp(name, "__sn_CARRY", 10) == 0 ||
@@ -3532,14 +3743,16 @@ static inline bool sn_collapse_preserves_object(const sn_collapse_context_t* con
                                                 const sn_module_t* source, sn_obj_id_t object)
 {
     sn_obj_type_t type = sn_obj_type(source, object);
-    sn_obj_id_t inst = type == SN_INST || type == SN_GATE ? object : type == SN_FAN ? sn_fan_owner(source, object)
+    sn_obj_id_t inst = sn_obj_type_has_outputs(type) ? object : type == SN_FAN ? sn_fan_owner(source, object)
                                                                         : SN_INVALID_ID;
     if (inst == SN_INVALID_ID)
         return false;
-    if (sn_obj_type(source, inst) == SN_GATE)
+    if (sn_obj_type(source, inst) == SN_GATE || sn_obj_type(source, inst) == SN_FA)
         return true;
     const sn_module_t* child = sn_design_get_module_const(context->design, sn_inst_module_id(source, inst));
     if (sn_module_is_blackbox(child))
+        return true;
+    if (context->keep_modules && context->keep_modules[child->id])
         return true;
     return context->preserve_technology_primitives && sn_module_is_technology_primitive(child);
 }
@@ -3567,6 +3780,15 @@ static inline void sn_module_collapse_into(sn_collapse_context_t* context, sn_mo
     assert(is_top || input_count == 0 || input_bindings);
     (void)input_count;
     context->active_modules[source_module_id] = 1;
+    size_t name_prefix = 0;
+    if (context->name_prefixes)
+    {
+        size_t length = strlen(state_prefix) + 1;
+        name_prefix = context->name_prefixes->size;
+        assert(length <= SIZE_MAX - name_prefix);
+        sn_vec_resize(char, context->name_prefixes, name_prefix + length);
+        memcpy(sn_vec_data(char, context->name_prefixes) + name_prefix, state_prefix, length);
+    }
 
     sn_vec_resize(sn_obj_id_t, &source->copy_ids, source->obj_types.size);
     for (size_t i = 0; i < source->copy_ids.size; i++)
@@ -3597,6 +3819,12 @@ static inline void sn_module_collapse_into(sn_collapse_context_t* context, sn_mo
             {
                 sn_obj_id_t new_object = sn_module_dup_obj_skeleton(context->target, source, old_object);
                 sn_vec_at(sn_obj_id_t, &source->copy_ids, old_object) = new_object;
+                if (context->qualify_object)
+                {
+                    size_t first_attribute = context->target->attribute_records.size;
+                    sn_module_dup_obj_metadata(context->target, new_object, source, old_object);
+                    context->qualify_object(context->target, new_object, first_attribute, state_prefix, sec_prefix);
+                }
             }
             else
                 assert(sn_vec_at(sn_obj_id_t, &source->copy_ids, old_object) != SN_INVALID_ID);
@@ -3607,8 +3835,12 @@ static inline void sn_module_collapse_into(sn_collapse_context_t* context, sn_mo
             if (sn_collapse_preserves_object(context, source, old_object))
             {
                 sn_obj_id_t new_object = sn_module_dup_obj_skeleton(context->target, source, old_object);
+                size_t first_attribute = context->target->attribute_records.size;
                 sn_vec_at(sn_obj_id_t, &source->copy_ids, old_object) = new_object;
                 sn_module_dup_obj_metadata(context->target, new_object, source, old_object);
+                if (context->qualify_object)
+                    context->qualify_object(context->target, new_object, first_attribute, state_prefix, sec_prefix);
+                sn_collapse_record_name(context, new_object, name_prefix);
                 continue;
             }
             sn_module_id_t child_id = sn_inst_module_id(source, old_object);
@@ -3672,6 +3904,9 @@ static inline void sn_module_collapse_into(sn_collapse_context_t* context, sn_mo
         sn_module_dup_obj_metadata(context->target, new_object, source, old_object);
         sn_module_prefix_state_names(context->target, first_attribute, state_prefix);
         sn_module_prefix_sec_metadata(context->target, first_attribute, sec_prefix);
+        if (context->qualify_object)
+            context->qualify_object(context->target, new_object, first_attribute, state_prefix, sec_prefix);
+        sn_collapse_record_name(context, new_object, name_prefix);
     }
 
     // Patch fanins after every source object has a mapping. This is needed for
@@ -3763,11 +3998,21 @@ static inline sn_module_id_t sn_design_collapse_module_internal(sn_design_t* des
         assert(active_modules);
     }
     sn_collapse_context_t context;
+    sn_vec_t component_names, name_prefixes;
+    sn_vec_init(&component_names);
+    sn_vec_init(&name_prefixes);
     context.design = design;
     context.target = flat;
     context.active_modules = active_modules;
     context.preserve_technology_primitives = preserve_technology_primitives;
+    context.keep_modules = NULL;
+    context.qualify_object = NULL;
+    context.component_names = &component_names;
+    context.name_prefixes = &name_prefixes;
     sn_module_collapse_into(&context, top_module_id, NULL, 0, true, NULL, "", "");
+    sn_collapse_resolve_names(&context);
+    sn_vec_destroy(&component_names);
+    sn_vec_destroy(&name_prefixes);
     free(active_modules);
 
     sn_module_link_pairs(flat);
@@ -4546,6 +4791,12 @@ static inline void sn_write_verilog_register_ctx(FILE* out, const sn_verilog_wri
         sn_write_verilog_ref_ctx(out, writer, reg_out);
         fputs(" <= ", out);
         sn_write_verilog_ref_ctx(out, writer, data);
+        // Data and enable can settle in different delta cycles. A final
+        // disabled evaluation must supersede a pending nonblocking load.
+        fputs(";\n    else ", out);
+        sn_write_verilog_ref_ctx(out, writer, reg_out);
+        fputs(" <= ", out);
+        sn_write_verilog_ref_ctx(out, writer, reg_out);
         fputs(";\n  end\n", out);
         return;
     }
@@ -4908,8 +5159,10 @@ static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t
             bool output_reg = port_registers && port_registers[object] != SN_INVALID_ID;
             if (output_reg)
                 sn_write_verilog_sec_identity(out, writer, port_registers[object], "sn_sec_identity");
-            fprintf(out, "  %s %s ", matching != SN_INVALID_ID ? "inout" : type == SN_PI ? "input" : "output",
-                    output_reg ? "reg" : "wire");
+            // Plain ports are implicit wires. Omit the redundant keyword: structural
+            // readers such as OpenSTA/OpenROAD reject "input wire" in this position.
+            fprintf(out, "  %s %s", matching != SN_INVALID_ID ? "inout" : type == SN_PI ? "input" : "output",
+                    output_reg ? "reg " : "");
             sn_write_verilog_range(out, module, object);
             sn_write_verilog_identifier(out, sn_obj_name(module, object));
             fputc(';', out);
@@ -4936,7 +5189,7 @@ static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t
             continue;
         if (type == SN_REG_OUT && port_registers && port_registers[object] != SN_INVALID_ID)
             continue;
-        if (type == SN_INST || type == SN_GATE)
+        if (sn_obj_type_has_outputs(type))
         {
             if (sn_owner_output_count(module, object) > 1)
                 continue;
@@ -5063,6 +5316,27 @@ static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t
             }
             sn_write_verilog_gate_named_ctx(out, writer, object,
                 sn_write_verilog_unique_name(module, object, name_counts));
+        }
+        else if (type == SN_FA)
+        {
+            // Portable full-adder equations; no vendor primitive is required.
+            for (uint32_t output = 0; output < 2; ++output) {
+                fputs("  assign ", out);
+                sn_write_verilog_ref_ctx(out, writer, object + 1 + output);
+                fputs(" = (", out);
+                sn_write_verilog_ref_ctx(out, writer, sn_obj_fanin(module, object, 0));
+                fputs(output ? " & " : " ^ ", out);
+                sn_write_verilog_ref_ctx(out, writer, sn_obj_fanin(module, object, 1));
+                fputs(output ? ") | ((" : ") ^ ", out);
+                if (output) {
+                    sn_write_verilog_ref_ctx(out, writer, sn_obj_fanin(module, object, 0));
+                    fputs(" ^ ", out);
+                    sn_write_verilog_ref_ctx(out, writer, sn_obj_fanin(module, object, 1));
+                    fputs(") & ", out);
+                }
+                sn_write_verilog_ref_ctx(out, writer, sn_obj_fanin(module, object, 2));
+                fputs(output ? ");\n" : ";\n", out);
+            }
         }
         else if (sn_obj_type_is_operator(type))
         {
@@ -5380,7 +5654,7 @@ static inline void sn_design_write_verilog_file(const sn_design_t* design, const
 
 // The format version covers field-layout changes. This signature additionally binds every serialized object type to
 // its numeric value, so reordering the enum cannot silently reinterpret an otherwise same-sized binary design.
-static inline uint32_t sn_binary_layout_signature(void)
+static inline uint32_t sn_binary_layout_signature_count(uint32_t count)
 {
     static const sn_obj_type_t types[] = {
         SN_NONE,       SN_PI,          SN_PO,          SN_CONST0,      SN_CONST1,      SN_CONST,
@@ -5393,9 +5667,10 @@ static inline uint32_t sn_binary_layout_signature(void)
         SN_CASE_NE,    SN_WILDCARD_EQ, SN_WILDCARD_NE, SN_LT,          SN_LE,          SN_GT,
         SN_GE,         SN_SHL,         SN_SHR,         SN_ASHL,        SN_ASHR,         SN_MUX,
         SN_BMUX,       SN_PMUX,        SN_CONCAT,      SN_REPLICATE,   SN_SLICE,       SN_CAST,
-        SN_LUT,        SN_GATE};
+        SN_LUT,        SN_GATE,        SN_FA};
     uint32_t hash = UINT32_C(2166136261);
-    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++)
+    assert(count <= sizeof(types) / sizeof(types[0]));
+    for (size_t i = 0; i < count; i++)
     {
         hash ^= types[i];
         hash *= UINT32_C(16777619);
@@ -5405,15 +5680,22 @@ static inline uint32_t sn_binary_layout_signature(void)
     return hash;
 }
 
+static inline uint32_t sn_binary_layout_signature(void)
+{
+    return sn_binary_layout_signature_count(SN_OBJ_TYPE_COUNT);
+}
+
 typedef struct sn_binary_writer_t
 {
     FILE* out;
     bool valid;
+    bool (*sink)(void *, const void *, size_t);
+    void *user;
 } sn_binary_writer_t;
 
 static inline sn_binary_writer_t sn_binary_writer_start(FILE* out)
 {
-    sn_binary_writer_t writer = {out, out != NULL};
+    sn_binary_writer_t writer = {out, out != NULL, NULL, NULL};
     return writer;
 }
 
@@ -5422,7 +5704,8 @@ static inline bool sn_binary_write_bytes(sn_binary_writer_t* writer, const void*
     assert(data || !size);
     if (!writer || !writer->valid)
         return false;
-    if (size && fwrite(data, 1, size, writer->out) != size)
+    if (size && (writer->sink ? !writer->sink(writer->user, data, size) :
+                 fwrite(data, 1, size, writer->out) != size))
         writer->valid = false;
     return writer->valid;
 }
@@ -5736,6 +6019,8 @@ static inline void sn_module_assert_valid(const sn_module_t* module)
     assert(sn_design_get_module_const(module->design, module->id) == module);
     assert(module->name < module->design->names.names.size);
     assert((module->flags & ~SN_MODULE_ALL_FLAGS) == 0);
+    assert(!(module->flags & SN_MODULE_BLACKBOX) || !(module->flags & SN_MODULE_PRIMITIVE));
+    assert(!(module->flags & SN_MODULE_PRIMITIVE) || !module->type_objects[SN_INST].size);
 
     size_t object_count = module->obj_types.size;
     assert(object_count < SN_INVALID_ID);
@@ -5924,7 +6209,7 @@ static inline void sn_module_assert_valid(const sn_module_t* module)
         assert(sn_obj_fanin_count(module, fan) == 1);
         sn_obj_id_t inst = sn_obj_fanin(module, fan, 0);
         assert(inst < object_count);
-        assert(sn_obj_type(module, inst) == SN_INST || sn_obj_type(module, inst) == SN_GATE);
+        assert(sn_obj_type_has_outputs(sn_obj_type(module, inst)));
         assert(fan > inst);
         uint32_t output_index = fan - inst - 1;
         (void)output_index;
@@ -6152,15 +6437,17 @@ static inline bool sn_binary_fold_pairs_v9(sn_module_t* module, const sn_vec_t* 
 }
 
 static inline bool sn_binary_read_module(sn_binary_reader_t* reader, sn_design_t* design, sn_module_id_t expected_id,
-                                         uint32_t version, uint8_t* module_name_seen)
+                                          uint32_t version, uint8_t* module_name_seen, uint32_t type_count)
 {
     sn_name_id_t name = sn_binary_read_u32(reader);
-    uint32_t flags = version >= 6 ? sn_binary_read_u32(reader) : SN_MODULE_NO_FLAGS;
+    uint32_t flags = version >= 6 ? sn_binary_read_u32(reader) : (uint32_t)SN_MODULE_NO_FLAGS;
     uint32_t fanouts_valid = sn_binary_read_u32(reader);
     uint32_t interface_locked = sn_binary_read_u32(reader);
     sn_module_id_t copy_module = sn_binary_read_u32(reader);
     if (!reader->valid || name >= design->names.names.size || module_name_seen[name] ||
-        (flags & ~SN_MODULE_ALL_FLAGS) != 0 || fanouts_valid > 1 || interface_locked > 1)
+        (flags & ~SN_MODULE_ALL_FLAGS) != 0 ||
+        ((flags & SN_MODULE_BLACKBOX) && (flags & SN_MODULE_PRIMITIVE)) ||
+        fanouts_valid > 1 || interface_locked > 1)
     {
         reader->valid = false;
         return false;
@@ -6183,7 +6470,7 @@ static inline bool sn_binary_read_module(sn_binary_reader_t* reader, sn_design_t
     sn_binary_read_u32_vec(reader, &module->obj_data);
     sn_binary_read_u32_vec(reader, &module->name_ids);
     sn_binary_read_u32_vec(reader, &module->fanins);
-    for (uint32_t type = 0; type < SN_OBJ_TYPE_COUNT; type++)
+    for (uint32_t type = 0; type < type_count; type++)
         sn_binary_read_u32_vec(reader, &module->type_objects[type]);
     sn_vec_t old_reg_flags, old_mem_depths;
     sn_vec_init(&old_reg_flags);
@@ -6334,13 +6621,13 @@ malformed:
     return false;
 }
 
-static inline bool sn_design_write_binary(FILE* out, const sn_design_t* design)
+// One canonical encoder serves both files and streaming consumers (e.g. hashes).
+static inline bool sn_design_encode_binary(sn_binary_writer_t writer, const sn_design_t* design)
 {
     static const uint8_t magic[8] = {'S', 'N', 'B', 'I', 'N', '\r', '\n', 0x1a};
-    if (!out || !design)
+    if (!writer.valid || !design)
         return false;
     sn_design_assert_valid(design);
-    sn_binary_writer_t writer = sn_binary_writer_start(out);
     sn_binary_write_bytes(&writer, magic, sizeof(magic));
     sn_binary_write_u32(&writer, SN_BINARY_FORMAT_VERSION);
     sn_binary_write_u32(&writer, sn_binary_layout_signature());
@@ -6387,7 +6674,12 @@ static inline bool sn_design_write_binary(FILE* out, const sn_design_t* design)
     sn_binary_write_u64(&writer, design->modules.size);
     for (size_t i = 0; i < design->modules.size; i++)
         sn_binary_write_module(&writer, sn_design_get_module_const(design, (sn_module_id_t)i));
-    return writer.valid && ferror(out) == 0;
+    return writer.valid;
+}
+
+static inline bool sn_design_write_binary(FILE* out, const sn_design_t* design)
+{
+    return sn_design_encode_binary(sn_binary_writer_start(out), design) && ferror(out) == 0;
 }
 
 static inline bool sn_design_write_binary_file(const sn_design_t* design, const char* path)
@@ -6492,9 +6784,10 @@ static inline sn_design_t* sn_design_read_binary_raw_status(FILE* in, sn_binary_
         status = SN_BINARY_READ_MAGIC;
     else if (version < SN_BINARY_MIN_READ_VERSION || version > SN_BINARY_FORMAT_VERSION)
         status = SN_BINARY_READ_VERSION;
-    else if (layout_signature != sn_binary_layout_signature() || object_type_count != SN_OBJ_TYPE_COUNT ||
-             register_fanin_count != (version >= 8 ? SN_REG_FANIN_COUNT : SN_BINARY_V7_REG_FANIN_COUNT) ||
-             memory_fanin_count != (version >= 8 ? SN_MEM_IN_FIXED_FANIN_COUNT : SN_BINARY_V7_MEM_OUT_FANIN_COUNT))
+    else if (!object_type_count || object_type_count > SN_OBJ_TYPE_COUNT ||
+             layout_signature != sn_binary_layout_signature_count(object_type_count) ||
+             register_fanin_count != (version >= 8 ? (uint32_t)SN_REG_FANIN_COUNT : SN_BINARY_V7_REG_FANIN_COUNT) ||
+             memory_fanin_count != (version >= 8 ? (uint32_t)SN_MEM_IN_FIXED_FANIN_COUNT : SN_BINARY_V7_MEM_OUT_FANIN_COUNT))
         status = SN_BINARY_READ_LAYOUT;
     if (status != SN_BINARY_READ_OK)
     {
@@ -6604,7 +6897,7 @@ static inline sn_design_t* sn_design_read_binary_raw_status(FILE* in, sn_binary_
     if (reader.valid && module_count && !module_name_seen)
         reader.valid = false;
     for (sn_module_id_t i = 0; reader.valid && i < module_count; i++)
-        sn_binary_read_module(&reader, design, i, version, module_name_seen);
+        sn_binary_read_module(&reader, design, i, version, module_name_seen, object_type_count);
     free(module_name_seen);
     if (reader.valid && version < 12)
         reader.valid = sn_binary_upgrade_constants(design);
