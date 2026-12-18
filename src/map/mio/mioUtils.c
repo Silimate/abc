@@ -1366,10 +1366,12 @@ void Nf_ManPrepareGate( int nVars, word uTruth, int * pComp, int * pPerm, Vec_Wr
 }
 void Nf_ManPreparePrint( int nVars, int * pComp, int * pPerm, char Line[2*720*64][8] )
 {
-    int nPerms = Extra_Factorial( nVars );
-    int nMints = (1 << nVars);
-    char * pChar, * pChar2;
+    int nPerms, nMints;
+    char Last[8], * pNext, * pChar, * pChar2;
     int i, p, c, n = 0;
+    if ( nVars < 0 || nVars > 6 ) return;
+    nPerms = Extra_Factorial( nVars );
+    nMints = (1 << nVars);
     for ( i = 0; i < nVars; i++ )
         Line[0][i] = 'A' + nVars - 1 - i;
     Line[0][nVars] = '+';
@@ -1381,14 +1383,16 @@ void Nf_ManPreparePrint( int nVars, int * pComp, int * pPerm, char Line[2*720*64
         {
             for ( c = 0; c < nMints; c++ )
             {
-                strcpy( Line[n+1], Line[n] ); n++;
-                pChar = &Line[n][pComp[c]];
+                // The last transition is scratch, beyond the printed table.
+                pNext = n+1 == 2*nPerms*nMints ? Last : Line[n+1];
+                memmove( pNext, Line[n], (size_t)nVars+2 ); n++;
+                pChar = &pNext[pComp[c]];
                 if ( *pChar >= 'A' && *pChar <= 'Z' )
                     *pChar += 'a' - 'A';
                 else if ( *pChar >= 'a' && *pChar <= 'z' )
                     *pChar -= 'a' - 'A';
             }
-            pChar  = &Line[n][pPerm[p]];
+            pChar  = (n == 2*nPerms*nMints ? Last : Line[n]) + pPerm[p];
             pChar2 = pChar + 1;
             ABC_SWAP( char, *pChar, *pChar2 );
         }
@@ -1768,7 +1772,7 @@ void Mio_LibraryMatchesStop( Mio_Library_t * pLib )
 }
 void Mio_LibraryMatchesStart( Mio_Library_t * pLib, int fPinFilter, int fPinPerm, int fPinQuick )
 {
-    extern Mio_Cell2_t * Nf_StoDeriveMatches( Vec_Mem_t * vTtMem, Vec_Wec_t * vTt2Match, int * pnCells, int fPinFilter, int fPinPerm, int fPinQuick );
+    extern Mio_Cell2_t * Nf_StoDeriveMatches( Mio_Library_t * pLib, Vec_Mem_t * vTtMem, Vec_Wec_t * vTt2Match, int * pnCells, int fPinFilter, int fPinPerm, int fPinQuick );
     if ( pLib->vTtMem && pLib->fPinFilter == fPinFilter && pLib->fPinPerm == fPinPerm && pLib->fPinQuick == fPinQuick )
         return;
     if ( pLib->vTtMem )
@@ -1781,7 +1785,7 @@ void Mio_LibraryMatchesStart( Mio_Library_t * pLib, int fPinFilter, int fPinPerm
     Vec_WecPushLevel( pLib->vTt2Match );
     Vec_WecPushLevel( pLib->vTt2Match );
     assert( Vec_WecSize(pLib->vTt2Match) == Vec_MemEntryNum(pLib->vTtMem) );
-    pLib->pCells = Nf_StoDeriveMatches( pLib->vTtMem, pLib->vTt2Match, &pLib->nCells, fPinFilter, fPinPerm, fPinQuick );
+    pLib->pCells = Nf_StoDeriveMatches( pLib, pLib->vTtMem, pLib->vTt2Match, &pLib->nCells, fPinFilter, fPinPerm, fPinQuick );
 }
 void Mio_LibraryMatchesFetch( Mio_Library_t * pLib, Vec_Mem_t ** pvTtMem, Vec_Wec_t ** pvTt2Match, Mio_Cell2_t ** ppCells, int * pnCells, int fPinFilter, int fPinPerm, int fPinQuick )
 {

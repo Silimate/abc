@@ -24,13 +24,19 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#define SN_LIBERTY_USE_ZLIB
 #include "sn.h"
+#include "snCom.h"
 #include "snMiniAig.h"
 #include "snBlast.h"
 #include "snGia.h"
 #include "snRead.h"
+#include "snRetime.h"
+#include <errno.h>
 #include "snLowerMem.h"
 #include "snCheck.h"
+#include "snAigCost.h"
+#include "base/parter/parterRun.h"
 #include "snMiniGate.h"
 #include "snMiniLut.h"
 #include "snMapDff.h"
@@ -38,6 +44,8 @@
 #include "snMapLut.h"
 #include "snMapTech.h"
 #include "snMux.h"
+#include "snMux4.h"
+#include "snOptArith.h"
 #include "base/main/mainInt.h"
 #include "map/mio/mio.h"
 #include "misc/util/utilNam.h"
@@ -71,38 +79,10 @@
 
 ABC_NAMESPACE_IMPL_START
 
-typedef struct Sn_Man_t_ Sn_Man_t;
 typedef struct Sn_TargetIdentity_t_
 {
     uint64_t Size, Hash;
 } Sn_TargetIdentity_t;
-struct Sn_Man_t_
-{
-    sn_design_t *      pDesign;
-    sn_module_id_t     Top;
-    sn_name_id_t       Name;
-    unsigned long long Revision;
-    int                Technology;
-    sn_module_id_t     BlastModule;
-    sn_name_id_t       BlastName;
-    sn_blast_boundary_t Boundary;
-    int                fBoundary;
-    int                fBlasted;
-    int                BlastMode;
-    Vec_Int_t *        vCecDescriptor;
-    int                CecCiCount, CecCoCount, CecRegCount;
-    int                fLastBlast;
-    const char *       pLastAnalysis; // diagnostic-only kind, static string
-    sn_module_id_t     LastBlastModule;
-    sn_name_id_t       LastBlastName;
-    unsigned long long LastBlastRevision;
-    ABC_UINT64_T       BlastBoundarySignature;
-    ABC_UINT64_T       BlastInterfaceSignature;
-    ABC_UINT64_T       BlastGenlibSignature;
-    ABC_UINT64_T       BlastToken;
-    sn_vec_t           TargetModels; // ordered source size/hash identities; independent of design-local model IDs
-    ABC_UINT64_T       TargetGenlibSignature;
-};
 
 enum
 {
@@ -115,6 +95,9 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Sn_CommandSlang( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Sn_CommandCollapse( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Sn_CommandOptArith( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Sn_CommandOptMux4( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Sn_CommandRetime( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Sn_CommandCheck( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Sn_CommandMapMem( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Sn_CommandLowerMem( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -136,23 +119,39 @@ static const char * Sn_ManPutNtkStatus( const Sn_Man_t * p, Abc_Ntk_t * pNtk );
 
 extern int tmpFile( const char * pPrefix, const char * pSuffix, char ** ppFileName );
 
-static inline Sn_Man_t * Sn_AbcGetMan( Abc_Frame_t * pAbc )
+/**Function*************************************************************
+
+  Synopsis    [Borrows the SN manager owned by this ABC frame.]
+
+***********************************************************************/
+Sn_Man_t * Sn_AbcGetMan( Abc_Frame_t * pAbc )
 {
     return (Sn_Man_t *)pAbc->pAbcSn;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Destroys the manager, optional attachment and owned design.]
+
+***********************************************************************/
 static void Sn_ManFree( Sn_Man_t * p )
 {
     if ( p == NULL )
         return;
     if ( p->fBoundary )
         sn_blast_boundary_destroy( &p->Boundary );
+    if ( p->pExtra ) p->pExtraHooks->destroy(p->pExtra);
     sn_design_destroy( p->pDesign );
     sn_vec_destroy( &p->TargetModels );
     Vec_IntFreeP(&p->vCecDescriptor);
     ABC_FREE( p );
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Publishes a manager while retaining selected mapping identities.]
+
+***********************************************************************/
 static void Sn_AbcUpdateMan( Abc_Frame_t * pAbc, Sn_Man_t * p )
 {
     Sn_Man_t * pOld = Sn_AbcGetMan(pAbc);
@@ -167,6 +166,11 @@ static void Sn_AbcUpdateMan( Abc_Frame_t * pAbc, Sn_Man_t * p )
     pAbc->pAbcSn = p;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Adopts a design and initializes its command provenance.]
+
+***********************************************************************/
 static Sn_Man_t * Sn_ManAlloc( sn_design_t * pDesign, sn_module_id_t Top )
 {
     Sn_Man_t * p;
@@ -180,7 +184,8 @@ static Sn_Man_t * Sn_ManAlloc( sn_design_t * pDesign, sn_module_id_t Top )
     p->Name = sn_design_get_module_const( pDesign, Top )->name;
     p->Revision = 1;
     for ( i = 0; i < pDesign->modules.size; i++ )
-        if ( sn_module_is_technology_primitive(sn_design_get_module_const(pDesign, (sn_module_id_t)i)) )
+        if ( !(sn_design_get_module_const(pDesign, (sn_module_id_t)i)->flags & SN_MODULE_PRIMITIVE) &&
+             sn_module_is_technology_primitive(sn_design_get_module_const(pDesign, (sn_module_id_t)i)) )
         {
             p->Technology = SN_COMMAND_TECH_XILINX_ULTRASCALE;
             break;
@@ -194,7 +199,12 @@ static Sn_Man_t * Sn_ManAlloc( sn_design_t * pDesign, sn_module_id_t Top )
     return p;
 }
 
-static void Sn_ManAdvanceRevision( Sn_Man_t * p )
+/**Function*************************************************************
+
+  Synopsis    [Invalidates extraction provenance after a logical edit.]
+
+***********************************************************************/
+void Sn_ManAdvanceRevision( Sn_Man_t * p )
 {
     assert( p && p->Revision != ULLONG_MAX );
     p->Revision++;
@@ -212,12 +222,273 @@ static int Sn_FileHasSuffix( const char * pFileName, const char * pSuffix )
     return nFileName >= nSuffix && strcmp( pFileName + nFileName - nSuffix, pSuffix ) == 0;
 }
 
-static int Sn_CommandCheckDesign( Abc_Frame_t * pAbc )
+/**Function*************************************************************
+
+  Synopsis    [Checks that this frame has a current SN design.]
+
+***********************************************************************/
+int Sn_CommandCheckDesign( Abc_Frame_t * pAbc )
 {
     if ( Sn_AbcGetMan(pAbc) != NULL )
         return 1;
     Abc_Print( -1, "There is no current SN design.\n" );
     return 0;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Resolves a literal module name or a decimal module ID.]
+
+***********************************************************************/
+sn_module_id_t Sn_CommandModuleId( const sn_design_t * d, const char * name )
+{
+    sn_module_id_t id = sn_design_find_module(d,name);
+    unsigned value = 0;
+    const unsigned char * digit;
+    if ( id != SN_INVALID_ID || name[0] != 'm' ) return id;
+    if ( !name[1] ) return SN_INVALID_ID;
+    for ( digit = (const unsigned char *)name+1; *digit; ++digit )
+    {
+        if ( *digit < '0' || *digit > '9' || value > (UINT_MAX-(*digit-'0'))/10 ) return SN_INVALID_ID;
+        value = 10*value+(*digit-'0');
+    }
+    if ( value >= d->modules.size ) return SN_INVALID_ID;
+    return (sn_module_id_t)value;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Reports measured local logic and occurrence-weighted storage costs.]
+
+***********************************************************************/
+void Sn_AigCostPrint( const sn_design_t * d, const Sn_AigCost_t * cost, int verbose, FILE * out )
+{
+    unsigned i;
+    if ( verbose )
+        for ( i = 0; i < cost->nModules; ++i )
+        {
+            const Sn_AigCostModule_t * m = cost->pModules+i;
+            const char * name;
+            if ( !m->fSelected ) continue;
+            name = sn_name_get(&d->names,sn_design_get_module_const(d,i)->name);
+            if ( !m->Known )
+                fprintf(out,"  %s (m%u): area unknown (%s); %llu occurrences.\n",name,i,
+                    m->UnknownReason[0] ? m->UnknownReason : "no supported model",(unsigned long long)m->Occurrences);
+            else
+                fprintf(out,"  %s (m%u): %llu ANDs, %u local levels, %llu flop bits, %llu SRAM bits, area %.9g; %llu occurrences.\n",
+                    name,i,(unsigned long long)m->Ands,m->Levels,(unsigned long long)m->FlopBits,
+                    (unsigned long long)m->SramBits,m->LocalArea,(unsigned long long)m->Occurrences);
+        }
+    fprintf(out,"AIG characterization: %u characterized masters, %u unknown; %llu unique ANDs, %u maximum local levels, %llu flop bits, %llu SRAM bits, known area %.9g.\n",
+        cost->nCharacterized,cost->nOpaque,(unsigned long long)cost->Ands,cost->MaxLevels,
+        (unsigned long long)cost->FlopBits,(unsigned long long)cost->SramBits,cost->LocalArea);
+    fprintf(out,"Expanded AIG costs: %llu ANDs, %llu flop bits, %llu SRAM bits, known area %.9g AND equivalents; unknown masters excluded.\n",
+        (unsigned long long)cost->ExpandedAnds,(unsigned long long)cost->ExpandedFlopBits,
+        (unsigned long long)cost->ExpandedSramBits,cost->ExpandedArea);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Characterizes each master without flattening hierarchy or changing logic.]
+
+***********************************************************************/
+static int Sn_CommandAigCost( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    Sn_Man_t * p = Sn_AbcGetMan(pAbc);
+    Sn_AigCost_t * cost = NULL;
+    const char * name = NULL;
+    char error[512] = {0};
+    double flop = 8, sram = 0.5;
+    unsigned top;
+    int i, all = 0, verbose = 0;
+    abctime start = Abc_Clock();
+    for ( i = 1; i < argc; ++i )
+    {
+        if ( !strcmp(argv[i],"-a") ) all = 1;
+        else if ( !strcmp(argv[i],"-v") ) verbose = 1;
+        else if ( !strcmp(argv[i],"-M") && i+1 < argc ) name = argv[++i];
+        else if ( (!strcmp(argv[i],"-D") || !strcmp(argv[i],"-R")) && i+1 < argc )
+        {
+            int isFlop = argv[i][1] == 'D';
+            const char * text = argv[++i];
+            char * end;
+            double value = strtod(text,&end);
+            if ( !*text || *end || !isfinite(value) || value <= 0 ) goto usage;
+            if ( isFlop ) flop = value; else sram = value;
+        }
+        else goto usage;
+    }
+    if ( name && all ) goto usage;
+    if ( !Sn_CommandCheckDesign(pAbc) ) return 1;
+    top = name ? Sn_CommandModuleId(p->pDesign,name) : p->Top;
+    if ( top == SN_INVALID_ID )
+    { fprintf(Abc_FrameReadErr(pAbc),"Unknown module: %s\n",name); return 1; }
+    if ( !Sn_AigCostCompute(p->pDesign,top,all,flop,sram,&cost,error,sizeof(error)) )
+    { fprintf(Abc_FrameReadErr(pAbc),"AIG characterization: %s\n",error); return 1; }
+    Sn_AigCostPrint(p->pDesign,cost,verbose,Abc_FrameReadOut(pAbc));
+    fprintf(Abc_FrameReadOut(pAbc),"AIG characterization time: %.6f s. Levels are local to each master, with child and storage boundaries cut.\n",
+        (double)(Abc_Clock()-start)/CLOCKS_PER_SEC);
+    Sn_AigCostFree(cost);
+    return 0;
+usage:
+    Abc_Print(-2,"usage: @aig_cost [-M module | -a] [-D flop_area] [-R sram_area] [-vh]\n");
+    Abc_Print(-2,"\t         measure local structurally hashed AIG nodes and levels without changing the design\n");
+    Abc_Print(-2,"\t-M str : module name or mID [default = current top and its reachable masters]\n");
+    Abc_Print(-2,"\t-a     : characterize all definitions; expanded totals still use the current top\n");
+    Abc_Print(-2,"\t-D num : positive area per flop bit [default = 8]\n");
+    Abc_Print(-2,"\t-R num : positive area per SRAM bit [default = 0.5]\n");
+    Abc_Print(-2,"\t-v     : show each master's local costs and occurrence count\n");
+    Abc_Print(-2,"\t         local levels are not full-hierarchy delay; unsupported or opaque areas remain unknown\n");
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Partitions local workloads or previews their indivisible groups.]
+
+***********************************************************************/
+static int Sn_CommandPartition( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    Sn_Man_t * p = Sn_AbcGetMan(pAbc);
+    Sn_AigCost_t * cost = NULL;
+    Prt_SnModel_t * model = NULL;
+    Prt_RunOptions_t options;
+    Prt_RunStats_t stats;
+    sn_design_t * result = NULL;
+    const char * name = NULL;
+    char error[512] = {0};
+    double cap = 100000, flop = 8, sram = 0.5, blocked = 0, total = 0;
+    unsigned top, id, v, known = 0, unknown = 0, oversized = 0;
+    int i, all = 0, verbose = 0, preview = 0, ok = 0;
+    abctime start = Abc_Clock();
+    Prt_RunOptionsDefault(&options);
+    for ( i = 1; i < argc; ++i )
+    {
+        if ( !strcmp(argv[i],"-a") ) all = 1;
+        else if ( !strcmp(argv[i],"-v") ) verbose = 1;
+        else if ( !strcmp(argv[i],"-p") ) preview = 1;
+        else if ( !strcmp(argv[i],"-M") && i+1 < argc ) name = argv[++i];
+        else if ( (!strcmp(argv[i],"-A") || !strcmp(argv[i],"-D") || !strcmp(argv[i],"-R") || !strcmp(argv[i],"-B")) && i+1 < argc )
+        {
+            int option = argv[i][1];
+            const char * text = argv[++i];
+            char * end;
+            double value = strtod(text,&end);
+            if ( !*text || *end || !isfinite(value) || value < 0 || (value == 0 && option != 'B') ) goto usage;
+            if ( option == 'B' ) { if ( value > 100 ) goto usage; options.Partition.BalanceTolerance = value/100; }
+            else if ( option == 'A' ) cap = value;
+            else if ( option == 'D' ) flop = value;
+            else sram = value;
+        }
+        else if ( (!strcmp(argv[i],"-S") || !strcmp(argv[i],"-P") || !strcmp(argv[i],"-J") || !strcmp(argv[i],"-C")) && i+1 < argc )
+        {
+            int option = argv[i][1];
+            const unsigned char * text = (const unsigned char *)argv[++i];
+            unsigned value = 0;
+            if ( !*text ) goto usage;
+            for ( ; *text; ++text )
+            {
+                if ( *text < '0' || *text > '9' || value > (UINT_MAX-(*text-'0'))/10 ) goto usage;
+                value = 10*value+(*text-'0');
+            }
+            if ( option == 'S' ) options.Partition.Seed = value;
+            else if ( option == 'C' ) { if ( value > 16 ) goto usage; options.nCoarseLevels = value; }
+            else if ( option == 'P' ) { if ( value > 1000 ) goto usage; options.Partition.nPasses = value; }
+            else { if ( value > 1000000 ) goto usage; options.nMaxSplits = value; }
+        }
+        else goto usage;
+    }
+    if ( name && all ) goto usage;
+    if ( !Sn_CommandCheckDesign(pAbc) ) return 1;
+    top = name ? Sn_CommandModuleId(p->pDesign,name) : p->Top;
+    if ( top == SN_INVALID_ID )
+    { fprintf(Abc_FrameReadErr(pAbc),"Unknown module: %s\n",name); return 1; }
+    if ( !sn_design_check(p->pDesign,Abc_FrameReadErr(pAbc),false) ) return 1;
+    if ( !preview )
+    {
+        Sn_Man_t * next;
+        options.Top = top; options.fAll = all;
+        options.MaxArea = cap; options.FlopArea = flop; options.SramArea = sram;
+        options.pLog = verbose ? Abc_FrameReadOut(pAbc) : NULL;
+        if ( !Prt_SnPartition(p->pDesign,&options,&result,&stats,error,sizeof(error)) )
+        { fprintf(Abc_FrameReadErr(pAbc),"Partition: %s\n",error); return 1; }
+        next = Sn_ManAlloc(result,p->Top);
+        next->Revision = p->Revision;
+        // Preserve diagnostic history without keeping a usable stale boundary.
+        next->fLastBlast = p->fLastBlast;
+        next->LastBlastModule = p->LastBlastModule;
+        next->LastBlastName = p->LastBlastName;
+        next->LastBlastRevision = p->LastBlastRevision;
+        next->BlastMode = p->BlastMode;
+        next->BlastBoundarySignature = p->BlastBoundarySignature;
+        next->pExtra = p->pExtra;
+        next->pExtraHooks = p->pExtraHooks;
+        p->pExtra = NULL;
+        p->pExtraHooks = NULL;
+        Sn_ManAdvanceRevision(next);
+        Sn_AbcUpdateMan(pAbc,next);
+        fprintf(Abc_FrameReadOut(pAbc),"Partition: %u splits, %u added part masters, %u relaxed splits, %u unknown and %u indivisible masters retained; known local area %.9g -> %.9g; cap %.9g verified for remaining masters.\n",
+            stats.nSplits,stats.nParts,stats.nRelaxed,stats.nUnknown,stats.nIndivisible,stats.InitialArea,stats.FinalArea,cap);
+        fprintf(Abc_FrameReadOut(pAbc),"Generated interfaces: %llu input bits, %llu output bits (cumulative); CPU %.6f s.\n",
+            (unsigned long long)stats.InputBits,(unsigned long long)stats.OutputBits,(double)(Abc_Clock()-start)/CLOCKS_PER_SEC);
+        return 0;
+    }
+    if ( !Sn_AigCostCompute(p->pDesign,top,all,flop,sram,&cost,error,sizeof(error)) ) goto done;
+    for ( id = 0; id < cost->nModules; ++id )
+    {
+        const Sn_AigCostModule_t * cm = cost->pModules+id;
+        const sn_module_t * m = sn_design_get_module_const(p->pDesign,id);
+        const char * module = sn_name_get(&p->pDesign->names,m->name);
+        double over = 0;
+        if ( !cm->fSelected ) continue;
+        if ( !cm->Known )
+        {
+            ++unknown;
+            fprintf(Abc_FrameReadOut(pAbc),"  %s (m%u): skipped unknown cost (%s).\n",module,id,cm->UnknownReason);
+            continue;
+        }
+        if ( !Prt_SnBuild(m,cm,&model,error,sizeof(error)) ) goto done;
+        ++known;
+        total += cm->LocalArea;
+        for ( v = 0; v < model->pGraph->nObjs; ++v )
+            if ( model->pGraph->pObjWeight[v] > cap ) over += model->pGraph->pObjWeight[v];
+        blocked += over;
+        oversized += cm->LocalArea > cap;
+        if ( verbose || cm->LocalArea > cap )
+            fprintf(Abc_FrameReadOut(pAbc),"  %s (m%u): local %.9g; %u objects, %u groups, %u SCCs; largest group %.9g (o%u), SCC %.9g (o%u); over-cap SCC area %.9g.\n",
+                module,id,cm->LocalArea,model->nMovable,model->nGroups,model->nScc,
+                model->MaxGroupWeight,model->MaxGroupObject,model->MaxSccWeight,model->MaxSccObject,over);
+        Prt_SnFree(model);
+        model = NULL;
+    }
+    fprintf(Abc_FrameReadOut(pAbc),"Partition preview: %u known masters, %u unknown, %u above local cap %.9g; indivisible over-cap area %.9g of %.9g (%.3f%%).\n",
+        known,unknown,oversized,cap,blocked,total,total > 0 ? 100*blocked/total : 0);
+    fprintf(Abc_FrameReadOut(pAbc),"Partition preview CPU: %.6f s. Design unchanged.\n",(double)(Abc_Clock()-start)/CLOCKS_PER_SEC);
+    ok = 1;
+done:
+    if ( !ok ) fprintf(Abc_FrameReadErr(pAbc),"Partition preview: %s\n",error);
+    Prt_SnFree(model);
+    Sn_AigCostFree(cost);
+    return !ok;
+usage:
+    Abc_Print(-2,"usage: @partition [-M module | -a] [-A area] [-B percent] [-P passes] [-S seed] [-J splits] [-C levels] [-D flop_area] [-R sram_area] [-pvh]\n");
+    Abc_Print(-2,"\t         split local workloads into acyclic blocks and verify the measured area cap\n");
+    Abc_Print(-2,"\t-M str : module name or mID [default = current top and its reachable masters]\n");
+    Abc_Print(-2,"\t-a     : examine all definitions\n");
+    Abc_Print(-2,"\t-A num : positive local area cap [default = 100000]\n");
+    Abc_Print(-2,"\t-D num : positive area per flop bit [default = 8]\n");
+    Abc_Print(-2,"\t-R num : positive area per SRAM bit [default = 0.5]\n");
+    Abc_Print(-2,"\t-B num : relative balance tolerance in percent [default = 10]\n");
+    Abc_Print(-2,"\t-P num : FM passes per bisection, 0..1000 [default = 4]\n");
+    Abc_Print(-2,"\t-S num : deterministic seed; zero uses fixed ready order [default = 1]\n");
+    Abc_Print(-2,"\t-C num : optional coarsening levels, 0..16 [default = 0]\n");
+    Abc_Print(-2,"\t-J num : maximum accepted bisections, 0..1000000 [default = 1024]\n");
+    Abc_Print(-2,"\t-p     : preview costs and indivisible groups; leave design unchanged\n");
+    Abc_Print(-2,"\t-v     : print split details, or every master in preview\n");
+    Abc_Print(-2,"\t         unknown and indivisible over-cap masters are retained and reported\n");
+    Abc_Print(-2,"\t         port-limit failures and exhausted work budgets leave the design unchanged\n");
+    Abc_Print(-2,"\t-h     : print the command usage\n");
+    return 1;
 }
 
 static Sn_Man_t * Sn_ManReadBinary( const char * pFileName, const char * pTopName, FILE * pError )
@@ -269,6 +540,11 @@ static Sn_Man_t * Sn_ManReadBinary( const char * pFileName, const char * pTopNam
     return Sn_ManAlloc( pDesign, Top );
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Duplicates an owned design and its command configuration.]
+
+***********************************************************************/
 static Sn_Man_t * Sn_ManDup( const Sn_Man_t * p )
 {
     sn_design_t * pDesign;
@@ -276,11 +552,19 @@ static Sn_Man_t * Sn_ManDup( const Sn_Man_t * p )
     if ( p == NULL )
         return NULL;
     pDesign = sn_design_dup( p->pDesign );
+    if ( pDesign == NULL )
+        return NULL;
     assert( p->Top < pDesign->modules.size );
     pNew = Sn_ManAlloc( pDesign, p->Top );
     pNew->Name = p->Name;
     pNew->Revision = p->Revision;
     pNew->Technology = p->Technology;
+    pNew->pExtraHooks = p->pExtraHooks;
+    if ( p->pExtra )
+    {
+        pNew->pExtra = p->pExtraHooks->duplicate(p->pExtra);
+        if ( !pNew->pExtra ) { Sn_ManFree(pNew); return NULL; }
+    }
     pNew->fLastBlast = p->fLastBlast;
     pNew->pLastAnalysis = p->pLastAnalysis;
     pNew->LastBlastModule = p->LastBlastModule;
@@ -399,7 +683,7 @@ static const char * Sn_ObjTypeNames[SN_OBJ_TYPE_COUNT] = {
     "+u", "-u", "~", "!", "&r", "~&r", "|r", "~|r", "^r", "~^r",
     "+", "-", "*", "/", "%", "**", "&", "|", "^", "~^", "&&", "||",
     "==", "!=", "===", "!==", "==?", "!=?", "<", "<=", ">", ">=", "<<", ">>", "<<<", ">>>",
-    "mux", "bmux", "pmux", "{,}", "repeat", "slice", "cast", "lut", "gate"
+    "mux", "bmux", "pmux", "{,}", "repeat", "slice", "cast", "lut", "gate", "fa"
 };
 
 static int Sn_DistribEntryCompare( const void * pLeft, const void * pRight )
@@ -627,7 +911,7 @@ static int Sn_DesignPrintCellArea( FILE * pOut, const sn_design_t * pDesign, sn_
             }
             else if ( Type >= SN_POS && Type <= SN_PMUX )
                 pCount = &Operators;
-            else if ( Type == SN_LUT )
+            else if ( Type == SN_LUT || Type == SN_FA )
                 pCount = &Operators;
             else if ( Type == SN_CONST0 || Type == SN_CONST1 || Type == SN_CONST )
                 pCount = &Constants;
@@ -837,7 +1121,12 @@ void Sn_Init( Abc_Frame_t * pAbc )
     Cmd_CommandAdd( pAbc, "New word level", "@slang", Sn_CommandSlang, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@read",  Sn_CommandRead,  0 );
     Cmd_CommandAdd( pAbc, "New word level", "@check", Sn_CommandCheck, 0 );
+    Cmd_CommandAdd( pAbc, "New word level", "@aig_cost", Sn_CommandAigCost, 0 );
+    Cmd_CommandAdd( pAbc, "New word level", "@partition", Sn_CommandPartition, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@collapse", Sn_CommandCollapse, 0 );
+    Cmd_CommandAdd( pAbc, "New word level", "@opt_arith", Sn_CommandOptArith, 0 );
+    Cmd_CommandAdd( pAbc, "New word level", "@opt_mux4", Sn_CommandOptMux4, 0 );
+    Cmd_CommandAdd( pAbc, "New word level", "@retime", Sn_CommandRetime, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@map_mem", Sn_CommandMapMem, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@lower_mem", Sn_CommandLowerMem, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@map_dsp", Sn_CommandMapDsp, 0 );
@@ -847,6 +1136,7 @@ void Sn_Init( Abc_Frame_t * pAbc )
     Cmd_CommandAdd( pAbc, "New word level", "@map_srl", Sn_CommandMapSrl, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@opt_mux", Sn_CommandOptMux, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@blast", Sn_CommandBlast, 0 );
+    Cmd_CommandAdd( pAbc, "New word level", "@blast2", Sn_CommandBlast, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@stitch", Sn_CommandStitch, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@put", Sn_CommandPut, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@read_lib", Sn_CommandReadLib, 0 );
@@ -916,11 +1206,12 @@ static int Sn_CommandSlang( Abc_Frame_t * pAbc, int argc, char ** argv )
     char * pTopName = NULL, * pExtraFile = NULL;
     Vec_Ptr_t * vDefines = Vec_PtrAlloc(4), * vFiles;
     Vec_Ptr_t * vBlackboxes = Vec_PtrAlloc(4);
-    Sn_ReadOptions_t Options = {0};
+    Sn_ReadOptions_t Options;
     sn_design_t * pDesign;
     sn_module_id_t Top;
     Sn_Man_t * p;
     int c, fVerbose = 0, fPreserve = 0, nFiles, i;
+    memset(&Options, 0, sizeof(Options));
     Extra_UtilGetoptReset();
     while ( (c = Extra_UtilGetopt(argc, argv, "MFDBIpvh")) != EOF )
     {
@@ -1007,6 +1298,207 @@ usage:
     return 1;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Retimes the selected SN module transactionally.]
+
+***********************************************************************/
+static int Sn_CommandRetime( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    Sn_Man_t * current, * work;
+    sn_module_id_t module;
+    const char * name = NULL;
+    int c, preview = 0, ignore_init = 0, direction = 0, verbose = 0, steps = 1000, result;
+    int growth = 0, conflicts = 0;
+    Extra_UtilGetoptReset();
+    while ( (c = Extra_UtilGetopt(argc, argv, "M:L:G:C:abinvh")) != EOF )
+    {
+        switch (c) {
+        case 'M': name = globalUtilOptarg; break;
+        case 'L': case 'G': case 'C': {
+            char * end;
+            long value;
+            errno = 0;
+            value = strtol(globalUtilOptarg, &end, 10);
+            if (!*globalUtilOptarg || *end || errno == ERANGE || value < 0 || value > INT_MAX) goto usage;
+            if (c == 'L') { if (value < 1 || value > 100000) goto usage; steps = (int)value; }
+            if (c == 'G') { if (value && (value < 100 || value > 100000)) goto usage; growth = (int)value; }
+            if (c == 'C') conflicts = (int)value;
+            break;
+        }
+        case 'i': ignore_init ^= 1; break;
+        case 'a': if (direction) goto usage; direction = 2; break;
+        case 'b': if (direction) goto usage; direction = 1; break;
+        case 'n': preview ^= 1; break;
+        case 'v': verbose ^= 1; break;
+        default: goto usage;
+        }
+    }
+    if (argc != globalUtilOptind) goto usage;
+    if (!Sn_CommandCheckDesign(pAbc)) return 1;
+    current = Sn_AbcGetMan(pAbc);
+    module = current->Top;
+    if (name) {
+        module = SN_INVALID_ID;
+        for (size_t i = 0; i < current->pDesign->modules.size; ++i)
+            if (!strcmp(name, sn_name_get(&current->pDesign->names,
+                       sn_design_get_module(current->pDesign, (sn_module_id_t)i)->name))) { module = (sn_module_id_t)i; break; }
+        if (module == SN_INVALID_ID) { fprintf(pAbc->Err, "@retime: module '%s' not found.\n", name); return 1; }
+    }
+    work = Sn_ManDup(current);
+    if (!work) return 1;
+    result = Sn_DesignRetimeWithLimits(work->pDesign, module, preview, steps, ignore_init, direction, verbose,
+                                      growth, conflicts, pAbc->Out, pAbc->Err);
+    if (!result || !sn_design_check(work->pDesign, pAbc->Err, false)) { Sn_ManFree(work); return 1; }
+    if (preview || result == 1) { Sn_ManFree(work); return 0; }
+    Sn_ManAdvanceRevision(work);
+    Sn_AbcUpdateMan(pAbc, work);
+    return 0;
+usage:
+    Abc_Print(-2, "usage: @retime [-M module] [-L steps] [-G percent] [-C conflicts] [-abinvh]\n"
+                 "         retiming of registers with matching clock/reset/set/enable controls\n"
+                 "  -M name : selected module definition (default: current top); children unchanged\n"
+                 "  -L num  : maximum nonempty guidance batches per clock/edge domain, 1..100000 (default: 1000)\n"
+                 "  -G num  : maximum register bits as percent of input, 100..100000 (default: 0 = unlimited)\n"
+                 "  -C num  : maximum conflicts per initial/reset SAT query (default: 0 = unlimited)\n"
+                 "  -i      : treat moved state as don't-care; skip initial-state computation\n"
+                 "  -b      : backward only; default is forward only\n"
+                 "  -a      : allow both directions; cannot combine with -b\n"
+                 "  -n      : preview only; leave SN and GIA unchanged\n"
+                 "  -v      : print detailed WLN guidance\n"
+                 "  -h      : print usage\n"
+                 "Default: move only fully initialized registers and compute their new initial values.\n"
+                 "Backward moves solve initial values with SAT; infeasible moves are skipped.\n"
+                 "SAT time and conflict limits default to zero (unlimited); -C optionally limits conflicts.\n"
+                 "A batch exceeding -G is discarded; the best earlier legal prefix is kept.\n"
+                 "With -i, known initial bits may be lost and new registers are uninitialized.\n"
+                 "Sync and async controls are preserved; different control classes never move together.\n"
+                 "Reset values are computed even with -i; infeasible reset/set moves are skipped.\n"
+                 "Clock/edge domains are visited separately; clock cones are fixed.\n"
+                 "Latches, LOOP pairs and opaque objects are fixed boundaries with zero output arrival.\n"
+                 "All RTL operators contribute AIG-level delay (minimum 1), including fixed operators.\n"
+                 "The estimate is maximum segment delay between boundaries, not delay through them.\n");
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Rewrites word-level addition and subtraction trees.]
+
+  Description []
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static int Sn_CommandOptArith( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    Sn_Man_t * current, * work;
+    sn_module_id_t root;
+    sn_opt_arith_stats_t stats;
+    const char * name = NULL;
+    int c, preview = 0, verbose = 0;
+    Extra_UtilGetoptReset();
+    while ((c = Extra_UtilGetopt(argc, argv, "M:nvh")) != EOF) {
+        if (c == 'M') name = globalUtilOptarg;
+        else if (c == 'n') preview ^= 1;
+        else if (c == 'v') verbose ^= 1;
+        else goto usage;
+    }
+    if (argc != globalUtilOptind) goto usage;
+    if (!Sn_CommandCheckDesign(pAbc)) return 1;
+    current = Sn_AbcGetMan(pAbc);
+    root = name ? sn_design_find_module(current->pDesign, name) : current->Top;
+    if (root == SN_INVALID_ID) { fprintf(pAbc->Err, "@opt_arith: module '%s' not found.\n", name); return 1; }
+    work = Sn_ManDup(current);
+    if (!work) return 1;
+    stats = sn_design_opt_arith(work->pDesign, root, verbose ? pAbc->Out : NULL);
+    if (!sn_design_check(work->pDesign, pAbc->Err, false)) { Sn_ManFree(work); return 1; }
+    fprintf(pAbc->Out, "@opt_arith: %zu carry-in additions in %zu module definitions%s.\n",
+            stats.carry_adds, stats.modules, preview ? " (preview; design unchanged)" : "");
+    fprintf(pAbc->Out, "@opt_arith: %zu CSA trees using %zu vector full adders%s.\n",
+            stats.csa_trees, stats.compressors, preview ? " (preview)" : "");
+    fprintf(pAbc->Out, "@opt_arith: %zu scalar carry-ins absorbed in CSA trees.\n", stats.absorbed_carries);
+    if (preview || (!stats.carry_adds && !stats.csa_trees)) { Sn_ManFree(work); return 0; }
+    Sn_ManAdvanceRevision(work);
+    Sn_AbcUpdateMan(pAbc, work);
+    return 0;
+usage:
+    Abc_Print(-2, "usage: @opt_arith [-M module] [-nvh]\n"
+                 "\t         fuses carry-ins and compresses word-level add/sub trees\n"
+                 "\t-M name : select module and reachable hierarchy [default = current top]\n"
+                 "\t-n      : toggle preview without changing SN or GIA [default = %s]\n"
+                 "\t-v      : toggle per-module rewrite counts [default = %s]\n"
+                 "\t-h      : print the command usage\n", preview ? "yes" : "no", verbose ? "yes" : "no");
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Balances word-level muxes and compresses LUT4 data cones.]
+
+  Description []
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static int Sn_CommandOptMux4( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    Sn_Man_t * current, * work;
+    sn_module_id_t root;
+    sn_mux4_stats_t stats;
+    const char * name = NULL;
+    int c, preview = 0, verbose = 0, area_only = 0, threshold = 0;
+    Extra_UtilGetoptReset();
+    while ((c = Extra_UtilGetopt(argc, argv, "M:L:anvh")) != EOF) {
+        if (c == 'M') name = globalUtilOptarg;
+        else if (c == 'L') {
+            char * end;
+            long value;
+            errno = 0;
+            value = strtol(globalUtilOptarg, &end, 10);
+            if (!*globalUtilOptarg || *end || errno == ERANGE || value < 0 || value > INT_MAX || value == 1) goto usage;
+            threshold = (int)value;
+        }
+        else if (c == 'n') preview ^= 1;
+        else if (c == 'v') verbose ^= 1;
+        else if (c == 'a') area_only ^= 1;
+        else goto usage;
+    }
+    if (argc != globalUtilOptind) goto usage;
+    if (!Sn_CommandCheckDesign(pAbc)) return 1;
+    current = Sn_AbcGetMan(pAbc);
+    root = name ? sn_design_find_module(current->pDesign, name) : current->Top;
+    if (root == SN_INVALID_ID) { fprintf(pAbc->Err, "@opt_mux4: module '%s' not found.\n", name); return 1; }
+    work = Sn_ManDup(current);
+    if (!work) return 1;
+    stats = sn_design_mux4_config(work->pDesign, root, verbose ? pAbc->Out : NULL, area_only != 0, (unsigned)threshold);
+    if (!sn_design_check(work->pDesign, pAbc->Err, false)) { Sn_ManFree(work); return 1; }
+    fprintf(pAbc->Out, "@opt_mux4: %zu triplets in %zu module definitions; %llu bus bits; estimated LUT4 saving %llu%s.\n",
+        stats.triplets, stats.modules, (unsigned long long)stats.bits, (unsigned long long)stats.savings,
+        preview ? " (preview; design unchanged)" : "");
+    fprintf(pAbc->Out, "@opt_mux4: %zu priority chains balanced; %s.\n", stats.chains,
+        area_only ? "area-only mode" : "depth-aware compression");
+    fprintf(pAbc->Out, "@opt_mux4: %zu delay-improving rotations.\n", stats.rotations);
+    fprintf(pAbc->Out, "@opt_mux4: %zu slice/replicate views exposed; %zu constant/repeated-leaf groups folded.\n", stats.views, stats.folds);
+    if (preview || (!stats.triplets && !stats.chains && !stats.rotations && !stats.views && !stats.folds)) { Sn_ManFree(work); return 0; }
+    Sn_ManAdvanceRevision(work);
+    Sn_AbcUpdateMan(pAbc, work);
+    return 0;
+usage:
+    Abc_Print(-2, "usage: @opt_mux4 [-M module] [-L num] [-anvh]\n"
+                 "\t         balances mux trees and compresses triplets for LUT4 mapping\n"
+                 "\t-M name : select module and reachable hierarchy [default = current top]\n"
+                 "\t-L num  : minimum priority-chain mux count; 0 chooses 8 for buses, 32 for scalars [default = 0]\n"
+                 "\t-a      : toggle area-only compression without depth guard [default = %s]\n"
+                 "\t-n      : toggle preview without changing SN or GIA [default = %s]\n"
+                 "\t-v      : toggle per-module rewrite counts [default = %s]\n"
+                 "\t-h      : print the command usage\n", area_only ? "yes" : "no", preview ? "yes" : "no", verbose ? "yes" : "no");
+    return 1;
+}
 static int Sn_CommandCollapse( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
     Sn_Man_t * p;
@@ -1057,7 +1549,8 @@ static int Sn_CommandMapTech( Abc_Frame_t * pAbc, int fMapMem, int fMapDsp, int 
     Sn_Man_t * p = Sn_ManDup( Sn_AbcGetMan(pAbc) );
     sn_tech_t Tech = sn_tech_xilinx_ultrascale();
     sn_tech_map_options_t Options = sn_tech_map_default_options();
-    sn_tech_map_stats_t Stats = {0};
+    sn_tech_map_stats_t Stats;
+    memset(&Stats, 0, sizeof(Stats));
     Options.map_memories = fMapMem != 0;
     Options.map_multipliers = fMapDsp != 0;
     Options.map_adders = fMapAdd != 0;
@@ -1134,9 +1627,10 @@ static int Sn_CommandLowerMem( Abc_Frame_t * pAbc, int argc, char ** argv )
     sn_module_id_t Root, Mapped;
     memset(&Ctx, 0, sizeof(Ctx));
     Extra_UtilGetoptReset();
-    while ((c = Extra_UtilGetopt(argc, argv, "MSIanh")) != EOF)
+    while ((c = Extra_UtilGetopt(argc, argv, "MSIacnh")) != EOF)
     {
         if (c == 'a') Ctx.all = true;
+        else if (c == 'c') Ctx.constant_writers = !Ctx.constant_writers;
         else if (c == 'n') fPreview = 1;
         else if (c == 'M' || c == 'S' || c == 'I')
         {
@@ -1192,6 +1686,7 @@ static int Sn_CommandLowerMem( Abc_Frame_t * pAbc, int argc, char ** argv )
     Ctx.cache = ABC_ALLOC(sn_module_id_t, Ctx.design->modules.size);
     for (size_t i = 0; i < Ctx.design->modules.size; i++) Ctx.cache[i] = SN_INVALID_ID;
     Mapped = sn_lower_mem_visit(&Ctx, Root, "");
+    if (!Ctx.valid) goto done;
     // Replace the selected definition, preserving its public name and all
     // callers. The old body is discarded in both top and non-top modes.
     if (Mapped != Root)
@@ -1204,25 +1699,7 @@ static int Sn_CommandLowerMem( Abc_Frame_t * pAbc, int argc, char ** argv )
         sn_module_id_t Top = pNew->Top;
         if (Top != Last)
         {
-            sn_module_t * A = sn_design_get_module(Ctx.design, Top);
-            sn_module_t * B = sn_design_get_module(Ctx.design, Last);
-            sn_design_invalidate_copies_to_module(Ctx.design, Top);
-            sn_design_invalidate_copies_to_module(Ctx.design, Last);
-            A->id = Last;
-            B->id = Top;
-            sn_vec_at(sn_module_t *, &Ctx.design->modules, Top) = B;
-            sn_vec_at(sn_module_t *, &Ctx.design->modules, Last) = A;
-            for (size_t i = 0; i < Ctx.design->modules.size; i++)
-            {
-                sn_module_t * M = sn_design_get_module(Ctx.design, (sn_module_id_t)i);
-                for (size_t j = 0; j < M->type_objects[SN_INST].size; j++)
-                {
-                    sn_obj_id_t Inst = sn_vec_at(sn_obj_id_t, &M->type_objects[SN_INST], j);
-                    sn_module_id_t Child = sn_inst_module_id(M, Inst);
-                    if (Child == Top || Child == Last)
-                        sn_obj_set_data(M, Inst, Child == Top ? Last : Top);
-                }
-            }
+            sn_design_swap_modules(Ctx.design, Top, Last);
             pNew->Top = Last;
         }
     }
@@ -1234,15 +1711,19 @@ static int Sn_CommandLowerMem( Abc_Frame_t * pAbc, int argc, char ** argv )
     Ret = 0;
     goto done;
 usage:
-    Abc_Print(-2, "usage: @lower_mem [-M module] [-I path]... [-S max_bits] [-anh]\n"
-                  "  Lower selected native arrays to registers and read muxes.\n"
-                  "  -M name : restrict to this module definition and its hierarchy (default: current top)\n"
-                  "  -I path : exact memory path or instance subtree, relative to selected root\n"
-                  "  -S bits : width * depth limit per array (intersects path selection)\n"
-                  "  -a      : explicitly select all native memories\n"
-                  "  -n      : preview only; report expansion and unsupported memories\n"
-                  "  At least one of -I, -S, -a is required. Multiple writers are rejected.\n"
-                  "  Two-state address semantics: out-of-range reads are zero; writes are ignored.\n");
+    Abc_Print(-2, "usage: @lower_mem [-M module] [-I path]... [-S max_bits] [-acnh]\n"
+                  "\t         lower selected native arrays to registers and read muxes\n"
+                  "\t-M <str> : selected module and hierarchy [default = current top]\n"
+                  "\t-I <str> : memory path or instance subtree, relative to selected root\n"
+                  "\t-S <num> : width times depth limit per array; intersects path selection\n"
+                  "\t-a       : explicitly select all native memories\n"
+                  "\t-c       : toggle disjoint constant writers on one clock [default = no]\n"
+                  "\t-n       : preview expansion and unsupported memories\n"
+                  "\t-h       : print the command usage\n"
+                  "\t         at least one of -I, -S, -a is required\n"
+                  "\t         -c requires distinct in-range constant addresses; no inferred priority\n"
+                  "\t         out-of-range reads are zero; writes are ignored\n");
+
 done:
     if (pNew) Sn_ManFree(pNew);
     ABC_FREE(Ctx.cache);
@@ -1345,12 +1826,13 @@ static int Sn_CommandMapFf( Abc_Frame_t * pAbc, int argc, char ** argv )
     sn_library_t * pLibrary;
     uint8_t * pTargets;
     sn_ff_map_stats_t Stats;
-    int c, fInfo = 0, Success;
+    int c, fInfo = 0, fDiscardInit = 0, Success;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "ih")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, "dih")) != EOF )
         if ( c == 'i' ) fInfo ^= 1;
+        else if ( c == 'd' ) fDiscardInit ^= 1;
         else goto usage;
-    if ( argc != globalUtilOptind ) goto usage;
+    if ( argc != globalUtilOptind || (fInfo && fDiscardInit) ) goto usage;
     if ( !Sn_CommandCheckDesign(pAbc) ) return 1;
     p = Sn_AbcGetMan(pAbc);
     pLibrary = p->pDesign->library;
@@ -1409,7 +1891,7 @@ static int Sn_CommandMapFf( Abc_Frame_t * pAbc, int argc, char ** argv )
     }
     pWork = Sn_ManDup(p);
     if ( !pWork ) { ABC_FREE(pTargets); return 1; }
-    Success = sn_design_map_ff(pWork->pDesign, pWork->Top, pTargets, &Stats, pAbc->Err) &&
+    Success = sn_design_map_ff_options(pWork->pDesign, pWork->Top, pTargets, fDiscardInit != 0, &Stats, pAbc->Err) &&
               sn_design_check(pWork->pDesign, pAbc->Err, false);
     ABC_FREE(pTargets);
     if ( !Success )
@@ -1422,10 +1904,15 @@ static int Sn_CommandMapFf( Abc_Frame_t * pAbc, int argc, char ** argv )
     Abc_Print(1, "Sequential cell mapping: %zu modules, %zu registers, %zu bits (%zu latch bits); "
                 "%zu clock/gate pin inversions, %zu verified inactive async ties.\n",
                 Stats.modules, Stats.registers, Stats.bits, Stats.latches, Stats.clock_inversions, Stats.inactive_ties);
+    if ( Stats.discarded_init_bits )
+        Abc_Print(1, "WARNING: discarded explicit initialization on %zu register bits in shared module definitions. "
+                    "Physical evaluation only; this mapping is not equivalence-preserving.\n", Stats.discarded_init_bits);
     return 0;
 usage:
-    Abc_Print(-2, "usage: @map_ff [-i]\n  -i : survey selected sequential cells without mutation\n"
-                 "Maps native FF/latch bits exactly or refuses transactionally. Explicit initialization, "
+    Abc_Print(-2, "usage: @map_ff [-d | -i]\n  -d : discard explicit register initialization for physical evaluation only\n"
+                 "       (not equivalence-preserving; disabled by default)\n"
+                 "  -i : survey selected sequential cells without mutation\n"
+                 "Maps native FF/latch bits exactly or refuses transactionally unless -d is requested. Initialization without -d, "
                  "joint async controls, and unproved scan ties are not approximated.\n");
     return 1;
 }
@@ -1434,8 +1921,9 @@ static int Sn_CommandMapDff( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
     Sn_Man_t * p;
     sn_dff_map_options_t Options = sn_dff_map_default_options();
-    sn_dff_map_stats_t Stats = {0};
+    sn_dff_map_stats_t Stats;
     int c, fVerbose = 0;
+    memset(&Stats, 0, sizeof(Stats));
     Extra_UtilGetoptReset();
     while ( (c = Extra_UtilGetopt(argc, argv, "cmlvh")) != EOF )
     {
@@ -1772,14 +2260,15 @@ static void Sn_CommandGiaSetNames( Gia_Man_t * pGia, const Sn_Man_t * p, int fOm
 
 static int Sn_CommandClockBlast( Abc_Frame_t * pAbc, Sn_Man_t * p, sn_module_id_t Top,
                                  int fTransition, int fZero, int fMacros, int fNamedStates,
-                                 int fStateActions, int fVerbose, const char * pConstraints )
+                                 int fStateActions, int ResetMode, int fVerbose, const char * pConstraints )
 {
     const sn_module_t * pTop = sn_design_get_module_const(p->pDesign, Top);
-    sn_clock_options_t Options = {0};
+    sn_clock_options_t Options;
     Vec_Int_t * pValues = Vec_IntAlloc(100);
     Gia_Man_t * pResult;
     const char * pReason;
     char * pText = pConstraints ? Abc_UtilStrsav((char *)pConstraints) : NULL, * pEntry = pText;
+    memset(&Options, 0, sizeof(Options));
     for ( size_t i = 0; i < pTop->type_objects[SN_PI].size; ++i )
     {
         sn_obj_id_t Obj = sn_vec_at(sn_obj_id_t, &pTop->type_objects[SN_PI], i);
@@ -1814,6 +2303,7 @@ static int Sn_CommandClockBlast( Abc_Frame_t * pAbc, Sn_Man_t * p, sn_module_id_
     Options.allow_macros = fMacros;
     Options.named_states = fNamedStates || fStateActions;
     Options.state_actions = fStateActions;
+    Options.reset_mode = (unsigned)ResetMode;
     Options.verbose = fVerbose;
     Options.pi_values = Vec_IntArray(pValues);
     Options.pi_count = Vec_IntSize(pValues);
@@ -1825,7 +2315,8 @@ static int Sn_CommandClockBlast( Abc_Frame_t * pAbc, Sn_Man_t * p, sn_module_id_
     Abc_FrameUpdateGia(pAbc, pResult);
     p->fBlasted = 0; // analysis is never a combinational reinsertion boundary
     p->fLastBlast = 0;
-    p->pLastAnalysis = fStateActions ? "state-action signature" : "clock abstraction";
+    p->pLastAnalysis = ResetMode == 1 ? "reset-action signature" : ResetMode == 2 ? "reset-asserted signature" :
+        fStateActions ? "state-action signature" : "clock abstraction";
     return 0;
 bad_constraint:
     Abc_Print(-1, "Invalid -R constraint: use distinct scalar top inputs, name=0,name=1; vector ports and bit selections are not supported.\n");
@@ -1878,8 +2369,15 @@ done:
     return Status;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Extracts an AIG using ordinary or context-aware bit-blasting.]
+
+***********************************************************************/
 static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
+    int fContext = !strcmp(argv[0], "@blast2");
+    sn_blast2_stats_t Report;
     Sn_Man_t * p;
     Gia_Man_t * pGia;
     Sn_GiaResult_t Result;
@@ -1887,9 +2385,10 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
     abctime clkBlast, clkImport, clkNames;
     int nMiniAnds;
     sn_blast_options_t Options = sn_blast_default_options();
-    sn_blast_hier_stats_t Stats = {0};
+    sn_blast_hier_stats_t Stats;
     Sn_GiaOptions_t Cuts;
     int fVerification = 0;
+    memset(&Stats, 0, sizeof(Stats));
     memset(&Cuts, 0, sizeof(Cuts));
     Cuts.Blast = sn_blast_default_options();
     Cuts.vModules = Vec_PtrAlloc(4);
@@ -1897,6 +2396,7 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
     char * pModuleName = NULL, * pConstraints = NULL;
     sn_module_id_t BlastModule;
     int c, fVerbose = 0, nNonCanonical = 0, nDuplicates = 0, fAbstract = 0, fStateActions = 0, fZero = 0, fMacros = 0, fNamedStates = 0, fOrdinaryOptions = 0;
+    int ResetMode = 0;
     // Header-level blast diagnostics go to stderr. Finish buffered @ps output
     // before any such diagnostic so redirected logs do not interleave mid-line.
     fflush( pAbc->Out );
@@ -1904,11 +2404,12 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
         fflush( stdout );
     Options.mode = SN_BLAST_SEQ;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "MABIVRNaqzuctdbrpfvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, fContext ? "Mctpfsvh" : "MABIVRENaqzuctdbrpfvh")) != EOF )
     {
         if ( strchr("cdbrpf", c) ) fOrdinaryOptions = 1;
         switch ( c )
         {
+        case 's': Options.field_rom = !Options.field_rom; break;
         case 'V': fVerification = 1; break;
         case 'A':
         case 'B':
@@ -1924,6 +2425,13 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
             break;
         case 'a': fAbstract = 1; break;
         case 'q': fStateActions = 1; break;
+        case 'E':
+            if ( globalUtilOptind >= argc || ResetMode ) goto usage;
+            if ( !strcmp(argv[globalUtilOptind], "reset") ) ResetMode = 1;
+            else if ( !strcmp(argv[globalUtilOptind], "asserted") ) ResetMode = 2;
+            else goto usage;
+            ++globalUtilOptind;
+            break;
         case 'z': fZero = 1; break;
         case 'u': fMacros = 1; break;
         case 'N': fNamedStates = 1; break;
@@ -1932,7 +2440,9 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
             pConstraints = argv[globalUtilOptind++];
             break;
         case 'M':
-            if ( globalUtilOptind >= argc )
+            if ( fContext && pModuleName )
+                goto usage;
+            if ( globalUtilOptind >= argc || (fContext && argv[globalUtilOptind][0] == '-') )
             {
                 Abc_Print( -1, "Command line switch \"-M\" should be followed by a module name.\n" );
                 goto usage;
@@ -1940,9 +2450,13 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
             pModuleName = argv[globalUtilOptind++];
             break;
         case 'c':
+            if ( fContext && Options.mode == SN_BLAST_TRANSITION )
+                goto usage;
             Options.mode = SN_BLAST_COMB;
             break;
         case 't':
+            if ( fContext && Options.mode == SN_BLAST_COMB )
+                goto usage;
             Options.mode = SN_BLAST_TRANSITION;
             break;
         case 'b':
@@ -1975,7 +2489,7 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
         goto usage;
     if (fVerification)
     {
-        if (fOrdinaryOptions || fAbstract || fStateActions || fZero || fMacros || fNamedStates ||
+        if (fOrdinaryOptions || fAbstract || fStateActions || ResetMode || fZero || fMacros || fNamedStates ||
             pConstraints || Options.mode != SN_BLAST_SEQ) goto usage;
         int Status = Sn_CommandBlastCuts(pAbc, pModuleName, &Cuts);
         Vec_PtrFree(Cuts.vModules);
@@ -1986,6 +2500,8 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
     Vec_PtrFreeP(&Cuts.vInstances);
     if ( ((fAbstract || fStateActions) && fOrdinaryOptions) || (fAbstract && fStateActions) ||
          (fStateActions && (fZero || Options.mode == SN_BLAST_TRANSITION)) ||
+         (ResetMode && (!fStateActions || fMacros || (ResetMode == 1 && pConstraints) ||
+                       (ResetMode == 2 && !pConstraints))) ||
          (!(fAbstract || fStateActions) && (fZero || fMacros || fNamedStates || pConstraints)) )
         goto usage;
     if ( !Sn_CommandCheckDesign(pAbc) )
@@ -1999,17 +2515,18 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
     }
     if ( sn_module_is_blackbox(sn_design_get_module_const(p->pDesign, BlastModule)) )
     {
-        Abc_Print( -1, "Cannot @blast: selected module \"%s\" is an opaque black box; "
+        Abc_Print( -1, "Cannot %s: selected module \"%s\" is an opaque black box; "
                        "blast its enclosing design to expose the black-box boundary.\n",
-                   sn_name_get(&p->pDesign->names,
+                   argv[0], sn_name_get(&p->pDesign->names,
                                sn_design_get_module_const(p->pDesign, BlastModule)->name) );
         return 1;
     }
     if ( fAbstract || fStateActions )
         return Sn_CommandClockBlast(pAbc, p, BlastModule, fStateActions || Options.mode == SN_BLAST_TRANSITION,
-                                   fZero, fMacros, fNamedStates, fStateActions, fVerbose, pConstraints);
+                                   fZero, fMacros, fNamedStates, fStateActions, ResetMode, fVerbose, pConstraints);
     sn_blast_boundary_init(&Boundary);
-    pGia = Sn_DesignToGia(p->pDesign, BlastModule, &Options, &Boundary, &Result);
+    pGia = fContext ? Sn_DesignToGia2(p->pDesign, BlastModule, &Options, &Boundary, &Result, &Report)
+                    : Sn_DesignToGia(p->pDesign, BlastModule, &Options, &Boundary, &Result);
     if ( pGia == NULL )
     {
         sn_blast_boundary_destroy(&Boundary);
@@ -2047,43 +2564,64 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
                    (unsigned long long)Stats.primary_input_bits, (unsigned long long)Stats.primary_output_bits,
                    (unsigned long long)Stats.flop_bits, (unsigned long long)Stats.memory_count,
                    (unsigned long long)Stats.multiplier_count );
-        Abc_Print( 1, "@blast phases: MiniAIG = %.2f s (%d ANDs)  GIA import = %.2f s (%d ANDs)  names = %.2f s.\n",
-                   (double)clkBlast / CLOCKS_PER_SEC, nMiniAnds, (double)clkImport / CLOCKS_PER_SEC,
+        if ( fContext )
+            Abc_Print( 1, "@blast2: %llu operators, %llu trials, %llu alternatives selected. MiniAIG levels %d -> %d.\n",
+                       (unsigned long long)Report.operators, (unsigned long long)Report.trials,
+                       (unsigned long long)Report.changes, Report.reference_depth, Report.final_depth );
+        Abc_Print( 1, "%s phases: MiniAIG = %.2f s (%d ANDs)  GIA import = %.2f s (%d ANDs)  names = %.2f s.\n",
+                   argv[0], (double)clkBlast / CLOCKS_PER_SEC, nMiniAnds, (double)clkImport / CLOCKS_PER_SEC,
                    Gia_ManAndNum(Abc_FrameReadGia(pAbc)), (double)clkNames / CLOCKS_PER_SEC );
         if ( nNonCanonical || nDuplicates )
-            Abc_Print( 1, "@blast names: %d boundary bit(s) have non-canonical names and %d received a #n suffix; "
+            Abc_Print( 1, "%s names: %d boundary bit(s) have non-canonical names and %d received a #n suffix; "
                           "name-based matching of these bits across @put is unreliable.\n",
-                       nNonCanonical, nDuplicates );
+                       argv[0], nNonCanonical, nDuplicates );
     }
     return 0;
 
 usage:
-    Abc_Print( -2, "usage: @blast [-M module] [-ctdbrpfaqNuzvh] [-R pin=0,pin=1]\n" );
     Vec_PtrFreeP(&Cuts.vModules);
     Vec_PtrFreeP(&Cuts.vInstances);
+    if ( fContext )
+    {
+        Abc_Print( -2, "usage: @blast2 [-M <str>] [-c | -t] [-pfsvh]\n" );
+        Abc_Print( -2, "\t           selects AIG structures per operator using arrival times and slack\n" );
+        Abc_Print( -2, "\t-M <str> : select the module for extraction and @put [default = top]\n" );
+        Abc_Print( -2, "\t-c       : use a combinational boundary [default = sequential]\n" );
+        Abc_Print( -2, "\t-t       : derive the sampled transition relation with free state inputs\n" );
+        Abc_Print( -2, "\t-p       : expand recognized primitive instances\n" );
+        Abc_Print( -2, "\t-f       : keep sequential library cells opaque\n" );
+        Abc_Print( -2, "\t-s       : toggle GF(256) trials for 8x8 ROMs (may increase depth) [default = no]\n" );
+        Abc_Print( -2, "\t-v       : toggle reporting trials, depth and runtime [default = no]\n" );
+        Abc_Print( -2, "\t-h       : print the command usage\n" );
+        return 1;
+    }
+    Abc_Print( -2, "usage: @blast [-M module] [-ctdbrpfaqNuzvh] [-R pin=0,pin=1] [-E reset|asserted]\n" );
     Abc_Print( -2, "\t         derives a flat AIG directly from the hierarchical SN design\n" );
     Abc_Print( -2, "       ordinary extraction: @blast [-M module] [-ctdbrpfv]\n" );
     Abc_Print( -2, "       positional CEC: @blast [-M module] [-V] [-B module]... [-I top/path]... [-A mem|mul]...\n" );
     Abc_Print( -2, "\t-V      : verification extraction, retaining raw state polarity; implied by -A/-B/-I\n" );
     Abc_Print( -2, "       @blast -a [-M module] [-t | -z] [-uNv] [-R pin=0,pin=1]\n" );
     Abc_Print( -2, "       @blast -q [-M module] [-uv] [-R pin=0,pin=1]\n" );
+    Abc_Print( -2, "       @blast -q -E reset | @blast -q -E asserted -R reset_n=0\n" );
     Abc_Print( -2, "\t-q      : named state-action/trigger proof signature, including plain latches;\n" );
     Abc_Print( -2, "\t          combinational only, not a time-step model; never eligible for @put\n" );
+    Abc_Print( -2, "\t-E mode : complementary reset-action or asserted-reset proof view (with -q)\n" );
+    Abc_Print( -2, "\t          one shared primary reset; asserted requires its single active -R constraint\n" );
     Abc_Print( -2, "\t-N      : pair states by instance/register identity, not index (with -a)\n" );
     Abc_Print( -2, "\t-u      : allow named opaque macro cuts (with -a or -q); model is explicitly conditional\n" );
     Abc_Print( -2, "\t-a      : checked closed single-clock analysis; refuses unsupported cuts/domains\n" );
     Abc_Print( -2, "\t-z      : explicitly assume zero for unspecified state (analysis only, with -a)\n" );
-    Abc_Print( -2, "\t-R list : constrain scalar inputs constantly (with -a or -q); async controls must prove inactive\n" );
+    Abc_Print( -2, "\t-R list : constrain scalar inputs constantly; async controls inactive unless -E asserted\n" );
     Abc_Print( -2, "\t          vector ports and bit selections are not supported\n" );
     Abc_Print( -2, "\t          unlike &sec -R, these constraints are permanent, not a startup reset\n" );
     Abc_Print( -2, "\t-M name : select the module replaced by a later @put [default = current top]\n" );
     Abc_Print( -2, "\t-c      : use combinational AIG mode\n" );
     Abc_Print( -2, "\t-t      : ordinary mode: sampled transition relation; with -a: checked free-state relation\n" );
-    Abc_Print( -2, "\t-b      : toggle Booth multiplier blasting [default = Baugh-Wooley]\n" );
+    Abc_Print( -2, "\t-b      : toggle arrival-driven Booth multiplier blasting [default = Baugh-Wooley]\n" );
     Abc_Print( -2, "\t-d      : toggle delay-oriented comparator blasting [default = enabled]\n" );
-    Abc_Print( -2, "\t-r      : toggle ripple-carry adders [default = Brent-Kung]\n" );
+    Abc_Print( -2, "\t-r      : toggle ripple-carry adders [default = Brent-Kung; profile-driven for multipliers]\n" );
     Abc_Print( -2, "\t-p      : expand mapped memory, DSP, and carry primitives for verification\n" );
-    Abc_Print( -2, "\t-f      : keep Liberty flip-flop cells as opaque boundaries (enables @put after mapping)\n" );
+    Abc_Print( -2, "\t-f      : keep Liberty FFs and cells without functions opaque (enables @put after mapping)\n" );
     Abc_Print( -2, "\t-v      : print bit-blasting statistics; analysis modes also print per-bit identity/phase\n" );
     Abc_Print( -2, "\t-h      : print the command usage\n" );
     return 1;
@@ -2137,7 +2675,7 @@ static Sn_MioBindings_t * Sn_MioBindingsStart( sn_library_t * pLibrary, Mio_Libr
     return p;
 }
 
-static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
+static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int fMulti )
 {
     extern Vec_Str_t * Abc_SclProduceGenlibStrSimple( SC_Lib * p );
     Sn_Man_t * p;
@@ -2150,14 +2688,8 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
     uint32_t * pTargets = NULL;
     char ** pTextPaths = NULL;
     SC_DontUse DontUse = {0, NULL};
-    int c, fMulti = 0, fMixedCorner = 0;
+    int fMixedCorner = 0;
     const sn_lib_t * pFirstTarget = NULL;
-    Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "mh")) != EOF )
-        if ( c == 'm' ) fMulti ^= 1;
-        else goto usage;
-    if ( argc - globalUtilOptind < 1 )
-        goto usage;
     if ( !Sn_CommandCheckDesign(pAbc) )
         return 1;
     p = Sn_AbcGetMan(pAbc);
@@ -2179,33 +2711,37 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
         if ( !pBundle )
             goto failed;
     }
-    pTargets = ABC_ALLOC(uint32_t, argc - globalUtilOptind);
-    pTextPaths = ABC_CALLOC(char *, argc - globalUtilOptind);
+    pTargets = ABC_ALLOC(uint32_t, nFiles);
+    pTextPaths = ABC_CALLOC(char *, nFiles);
     if ( !pTargets || !pTextPaths ) goto failed;
-    for ( int Arg = globalUtilOptind; Arg < argc; ++Arg )
+    for ( int Arg = 0; Arg < nFiles; ++Arg )
     {
         uint32_t Reuse = SN_LIB_NONE;
-        int Binary = sn_lib_is_binary_file(argv[Arg]);
-        pModel = sn_lib_load_any(argv[Arg]);
-        if ( !sn_lib_ok(pModel) ) goto failed;
+        int Binary = sn_lib_is_binary_file(pFiles[Arg]);
+        pModel = sn_lib_load_any(pFiles[Arg]);
+        if ( !sn_lib_ok(pModel) )
+        {
+            Abc_Print(-1, "@read_lib: cannot load %s.\n", pFiles[Arg]);
+            goto failed;
+        }
         // Binary SN models contain functions, not an ABC SCL representation.
         // Reuse the recorded source only after checking its entire byte identity;
         // a same-named corner or a changed file is never a timing substitute.
-        const char * pTextPath = Binary ? pModel->path : argv[Arg];
+        const char * pTextPath = Binary ? pModel->path : pFiles[Arg];
         uint64_t TextSize = 0, TextHash = 0;
         if ( Binary && (!pTextPath || !sn_lib_source_identity(pTextPath, &TextSize, &TextHash) ||
                         TextSize != pModel->source_size || TextHash != pModel->source_hash) )
         {
             Abc_Print(-1, "Binary target %s needs its byte-identical Liberty source (%s); "
                           "recorded size/hash did not match an available file.\n",
-                      argv[Arg], pTextPath ? pTextPath : "no recorded path");
+                      pFiles[Arg], pTextPath ? pTextPath : "no recorded path");
             goto failed;
         }
-        pTextPaths[Arg - globalUtilOptind] = sn_lib_copy_string(pTextPath);
-        if ( !pTextPaths[Arg - globalUtilOptind] ) goto failed;
+        pTextPaths[Arg] = sn_lib_copy_string(pTextPath);
+        if ( !pTextPaths[Arg] ) goto failed;
         if ( Binary )
             Abc_Print(1, "Binary target %s: verified source size/hash for SCL timing reuse from %s.\n",
-                      argv[Arg], pTextPath);
+                      pFiles[Arg], pTextPath);
         for ( uint32_t i = 0; pBundle && i < pBundle->model_count; ++i )
             if ( pBundle->models[i]->source_hash == pModel->source_hash &&
                  pBundle->models[i]->source_size == pModel->source_size )
@@ -2220,17 +2756,29 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
             Reuse = pBundle ? pBundle->model_count : 0;
             pAddition = sn_library_create(pModel);
             pModel = NULL; // create consumes the model on success or failure
-            if ( !pAddition ) goto failed;
+            if ( !pAddition )
+            {
+                Abc_Print(-1, "@read_lib: cannot create an SN library from %s.\n", pFiles[Arg]);
+                goto failed;
+            }
             if ( !pBundle ) pBundle = pAddition;
-            else if ( !sn_library_append(pBundle, pAddition) ) goto failed;
+            else if ( !sn_library_append(pBundle, pAddition) )
+            {
+                Abc_Print(-1, "@read_lib: cannot append %s to the library bundle (duplicate cell names across libraries?).\n", pFiles[Arg]);
+                goto failed;
+            }
             pAddition = NULL;
         }
-        pTargets[Arg - globalUtilOptind] = Reuse;
+        pTargets[Arg] = Reuse;
     }
     // Prepare all three ABC representations before changing any global handle.
     // This is the preparation part of Abc_SclInstallGenlib, split from its
     // non-transactional global installation so a failure cannot corrupt SN.
-    if ( !sn_library_compile(pBundle) ) goto failed;
+    if ( !sn_library_compile(pBundle) )
+    {
+        Abc_Print(-1, "@read_lib: SN library function compilation failed.\n");
+        goto failed;
+    }
     // Keep unsupported cells in SN for preservation, but do not let the SCL
     // converter offer them as targets which the checked binder cannot consume.
     DontUse.dont_use_list = ABC_ALLOC(char *, pBundle->cell_count);
@@ -2242,13 +2790,13 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
             Abc_Print(1, "Excluded mapping target %s (%u inputs, %u outputs): checked binding supports at most 16 inputs and 2 outputs.\n",
                       sn_library_cell_name(pBundle, Cell), pBundle->cells[Cell].input_count, pBundle->cells[Cell].output_count);
         }
-    for ( int Arg = globalUtilOptind; Arg < argc; ++Arg )
+    for ( int Arg = 0; Arg < nFiles; ++Arg )
     {
-        uint32_t ModelId = pTargets[Arg - globalUtilOptind];
+        uint32_t ModelId = pTargets[Arg];
         const sn_lib_t * pTarget = pBundle->models[ModelId];
         int Duplicate = 0, Eligible = 0;
-        for ( int Prior = globalUtilOptind; Prior < Arg; ++Prior )
-            Duplicate |= pTargets[Prior - globalUtilOptind] == ModelId;
+        for ( int Prior = 0; Prior < Arg; ++Prior )
+            Duplicate |= pTargets[Prior] == ModelId;
         if ( Duplicate ) continue;
         for ( uint32_t Cell = 0; Cell < pBundle->cell_count; ++Cell )
             if ( pBundle->cells[Cell].model == pTarget &&
@@ -2259,7 +2807,7 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
                 ++Eligible;
         if ( !Eligible )
         {
-            Abc_Print(1, "Target %s contributes interfaces only (no eligible combinational cells).\n", argv[Arg]);
+            Abc_Print(1, "Target %s contributes interfaces only (no eligible combinational cells).\n", pFiles[Arg]);
             continue;
         }
         if ( pFirstTarget &&
@@ -2284,11 +2832,15 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
               ((strcmp(pCapUnit, "pf") && strcmp(pCapUnit, "ff")) ||
                !isfinite(pTarget->capacitive_load_unit) || pTarget->capacitive_load_unit <= 0)) )
         {
-            Abc_Print(-1, "Unsupported explicit Liberty time/load units in %s.\n", argv[Arg]);
+            Abc_Print(-1, "Unsupported explicit Liberty time/load units in %s.\n", pFiles[Arg]);
             goto failed;
         }
-        SC_Lib * pNext = Abc_SclReadLiberty(pTextPaths[Arg - globalUtilOptind], 0, 0, DontUse, !fMulti);
-        if ( !pNext ) goto failed;
+        SC_Lib * pNext = Abc_SclReadLiberty(pTextPaths[Arg], 0, 0, DontUse, !fMulti);
+        if ( !pNext )
+        {
+            Abc_Print(-1, "@read_lib: SCL reader failed on %s.\n", pFiles[Arg]);
+            goto failed;
+        }
         if ( !pScl ) pScl = pNext;
         else
         {
@@ -2308,13 +2860,20 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
             }
             pMerged = Abc_SclMergeLibraries(pScl, pNext, 0);
             Abc_SclLibFree(pNext);
-            if ( !pMerged ) goto failed;
+            if ( !pMerged )
+            {
+                Abc_Print(-1, "@read_lib: cannot merge %s into the target library.\n", pFiles[Arg]);
+                goto failed;
+            }
             Abc_SclLibFree(pScl);
             pScl = pMerged;
         }
     }
     if ( !pScl || Abc_SclLibClassNum(pScl) < 3 )
+    {
+        Abc_Print(-1, "@read_lib: the target library has too few cell classes (%d).\n", pScl ? Abc_SclLibClassNum(pScl) : 0);
         goto failed;
+    }
     // The stock genlib text adapter uses 200-byte formatting buffers. Refuse
     // unrepresentable targets before entering it (including Release builds).
     {
@@ -2334,13 +2893,16 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
     {
         Vec_Str_t * pText = Abc_SclProduceGenlibStrSimple(pScl);
         Vec_Str_t * pText2 = Vec_StrDup(pText);
-        pMio = Mio_LibraryRead(argv[globalUtilOptind], Vec_StrArray(pText), NULL, 0, 0);
-        pAmap = Amap_LibReadAndPrepare(argv[globalUtilOptind], Vec_StrArray(pText2), 0, 0);
+        pMio = Mio_LibraryRead(pFiles[0], Vec_StrArray(pText), NULL, 0, 0);
+        pAmap = Amap_LibReadAndPrepare(pFiles[0], Vec_StrArray(pText2), 0, 0);
         Vec_StrFree(pText);
         Vec_StrFree(pText2);
     }
     if ( !pMio || !pAmap || !(pBindings = Sn_MioBindingsStart(pBundle, pMio)) )
+    {
+        Abc_Print(-1, "@read_lib: genlib/binding preparation failed (mio=%d amap=%d).\n", pMio != NULL, pAmap != NULL);
         goto failed;
+    }
     Sn_MioBindingsFree(pBindings);
     if ( Abc_FrameReadLibSuper() )
         Map_SuperLibFree((Map_SuperLib_t *)Abc_FrameReadLibSuper());
@@ -2359,11 +2921,14 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
     }
     sn_library_release(p->pDesign->library);
     p->pDesign->library = pBundle;
-    sn_vec_resize(Sn_TargetIdentity_t, &p->TargetModels, argc - globalUtilOptind);
-    for ( int Arg = globalUtilOptind; Arg < argc; ++Arg )
+    for ( sn_module_id_t Module = 0; Module < p->pDesign->modules.size; ++Module )
+        if ( p->pDesign->placement )
+            p->pDesign->placement_hooks->touch(p->pDesign->placement, Module);
+    sn_vec_resize(Sn_TargetIdentity_t, &p->TargetModels, nFiles);
+    for ( int Arg = 0; Arg < nFiles; ++Arg )
     {
-        const sn_lib_t * pTarget = pBundle->models[pTargets[Arg - globalUtilOptind]];
-        Sn_TargetIdentity_t * pIdentity = &sn_vec_at(Sn_TargetIdentity_t, &p->TargetModels, Arg - globalUtilOptind);
+        const sn_lib_t * pTarget = pBundle->models[pTargets[Arg]];
+        Sn_TargetIdentity_t * pIdentity = &sn_vec_at(Sn_TargetIdentity_t, &p->TargetModels, Arg);
         pIdentity->Size = pTarget->source_size;
         pIdentity->Hash = pTarget->source_hash;
     }
@@ -2371,7 +2936,7 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
     p->TargetGenlibSignature = Sn_GenlibSignature(pMio);
     ABC_FREE(DontUse.dont_use_list);
     ABC_FREE(pTargets);
-    for ( int i = 0; i < argc - globalUtilOptind; ++i ) ABC_FREE(pTextPaths[i]);
+    for ( int i = 0; i < nFiles; ++i ) ABC_FREE(pTextPaths[i]);
     ABC_FREE(pTextPaths);
     Abc_Print( 1, "Bound SN library: %u cells; target uses %d genlib outputs (%s).\n",
                pBundle->cell_count, Mio_LibraryReadGateNum(pMio), fMulti ? "twins enabled" : "single-output" );
@@ -2380,7 +2945,7 @@ failed:
     ABC_FREE(DontUse.dont_use_list);
     ABC_FREE(pTargets);
     if ( pTextPaths )
-        for ( int i = 0; i < argc - globalUtilOptind; ++i ) ABC_FREE(pTextPaths[i]);
+        for ( int i = 0; i < nFiles; ++i ) ABC_FREE(pTextPaths[i]);
     ABC_FREE(pTextPaths);
     Sn_MioBindingsFree(pBindings);
     sn_lib_destroy(pModel);
@@ -2391,12 +2956,77 @@ failed:
     if ( pAmap ) Amap_LibFree(pAmap);
     Abc_Print( -1, "Cannot @read_lib: library preparation or checked binding failed; existing state is unchanged.\n" );
     return 1;
+}
+
+// Each list entry is a complete path. Keep spaces inside the path and reject
+// unreadable lists before preparing any of the target libraries.
+static int Sn_ReadLibList( Vec_Ptr_t * vPaths, const char * pName )
+{
+    FILE * pFile = fopen(pName, "r");
+    Vec_Str_t * vLine;
+    int c, fOk;
+    if ( !pFile )
+    {
+        Abc_Print(-1, "@read_lib: cannot open library list %s.\n", pName);
+        return 0;
+    }
+    vLine = Vec_StrAlloc(256);
+    do
+    {
+        char * pBeg, * pEnd;
+        Vec_StrClear(vLine);
+        while ( (c = fgetc(pFile)) != EOF && c != '\n' && c != 0 )
+            Vec_StrPush(vLine, (char)c);
+        Vec_StrPush(vLine, 0);
+        pBeg = Vec_StrArray(vLine);
+        pEnd = pBeg + Vec_StrSize(vLine) - 1;
+        while ( pBeg < pEnd && isspace((unsigned char)*pBeg) ) ++pBeg;
+        while ( pEnd > pBeg && isspace((unsigned char)pEnd[-1]) ) --pEnd;
+        *pEnd = 0;
+        if ( *pBeg && *pBeg != '#' )
+            Vec_PtrPush(vPaths, Abc_UtilStrsav(pBeg));
+    }
+    while ( c == '\n' );
+    fOk = c == EOF && !ferror(pFile);
+    if ( fclose(pFile) || !fOk )
+    {
+        Abc_Print(-1, "@read_lib: cannot read library list %s.\n", pName);
+        fOk = 0;
+    }
+    Vec_StrFree(vLine);
+    return fOk;
+}
+
+static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    Vec_Ptr_t * vPaths = Vec_PtrAlloc(8);
+    int c, fMulti = 0, Status = 1;
+    Extra_UtilGetoptReset();
+    while ( (c = Extra_UtilGetopt(argc, argv, "mf:h")) != EOF )
+    {
+        if ( c == 'm' ) fMulti ^= 1;
+        else if ( c == 'f' )
+        {
+            if ( !Sn_ReadLibList(vPaths, globalUtilOptarg) )
+                goto done;
+        }
+        else goto usage;
+    }
+    for ( int i = globalUtilOptind; i < argc; ++i )
+        Vec_PtrPush(vPaths, Abc_UtilStrsav(argv[i]));
+    if ( !Vec_PtrSize(vPaths) )
+        goto usage;
+    Status = Sn_ReadLibPaths(pAbc, Vec_PtrSize(vPaths), (char **)Vec_PtrArray(vPaths), fMulti);
+    goto done;
 usage:
-    Abc_Print( -2, "usage: @read_lib [-m] <file.lib|file.snlib> [file.lib|file.snlib ...]\n" );
+    Abc_Print( -2, "usage: @read_lib [-m] [-f list.txt] [file.lib | file.lib.gz | file.snlib ...]\n" );
     Abc_Print( -2, "\tloads and checks a single-output mapping target, retaining parser-order SN cell IDs\n" );
+    Abc_Print( -2, "\t-f adds paths relative to the working directory, one per line (# for comments)\n" );
     Abc_Print( -2, "\t-m enables two-output mapping cells with checked physical pin correspondence\n" );
     Abc_Print( -2, "\tbinary targets require their recorded text source with matching byte size and hash\n" );
-    return 1;
+done:
+    Vec_PtrFreeFree(vPaths);
+    return Status;
 }
 
 static Abc_Ntk_t * Sn_MapCellPartition( void * pContext, sn_module_id_t Module, const char * pName, Mini_Aig_t * pMini )
@@ -2504,13 +3134,15 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
     Sn_ManAdvanceRevision(pWork);
     Sn_AbcUpdateMan(pAbc, pWork);
     Abc_Print(1, "Cell hierarchy: %u mapped definitions, %u primitives, %u empty; %llu input ANDs, "
-                "%llu cell owners. Time = %.2f s.\n", Stats.mapped_modules, Stats.primitive_modules,
+                "%llu cell owners. Time = %.2f s. Mapping ANDs = %llu; constant loop bits = %llu.\n", Stats.mapped_modules, Stats.primitive_modules,
                 Stats.empty_modules, (unsigned long long)Stats.input_ands,
-                (unsigned long long)Stats.output_cells, (double)(Abc_Clock() - Started) / CLOCKS_PER_SEC);
+                (unsigned long long)Stats.output_cells, (double)(Abc_Clock() - Started) / CLOCKS_PER_SEC,
+                (unsigned long long)Stats.mapping_ands, (unsigned long long)Stats.constant_loop_bits);
     return 0;
 usage:
     Abc_Print(-2, "usage: @map_cell [-vh]\n"
                  "  Maps each reachable module definition with nf, preserving hierarchy and state/macro cuts.\n"
+                 "  Proves wiring-constant loop inputs before mapping; retains all boundary slots.\n"
                  "  Serial in-process mapping; requires @read_lib; leaves ABC workspaces unchanged.\n"
                  "  -v prints progress and mapper runtime for each definition.\n");
     return 1;
@@ -2588,7 +3220,13 @@ static int Sn_CommandPut( Abc_Frame_t * pAbc, int argc, char ** argv )
         sn_design_t * pWork = sn_design_dup(p->pDesign);
         const char * pReason = NULL;
         char Name[64];
-        unsigned Suffix = (unsigned)pWork->modules.size;
+        unsigned Suffix;
+        if ( !pWork )
+        {
+            Abc_Print(-1, "Cannot @put -n: design copy failed.\n");
+            return 1;
+        }
+        Suffix = (unsigned)pWork->modules.size;
         do { snprintf(Name, sizeof(Name), "sn_network_mapped_%u", Suffix++); }
         while ( sn_design_find_module(pWork, Name) != SN_INVALID_ID );
         Top = sn_design_add_mapped_network(pWork, p->BlastModule, Abc_FrameReadNtk(pAbc),
@@ -2622,7 +3260,14 @@ static int Sn_CommandPut( Abc_Frame_t * pAbc, int argc, char ** argv )
         {
             sn_design_t * pWork = sn_design_dup(p->pDesign);
             char TemporaryName[64];
-            uint32_t Suffix = (uint32_t)pWork->modules.size;
+            uint32_t Suffix;
+            if ( !pWork )
+            {
+                Abc_Print(-1, "Cannot @put: design copy failed.\n");
+                Abc_NtkDelete(pNtk);
+                return 1;
+            }
+            Suffix = (uint32_t)pWork->modules.size;
             do { snprintf(TemporaryName, sizeof(TemporaryName), "sn_gate_mapped_%u", Suffix++); }
             while ( sn_design_find_module(pWork, TemporaryName) != SN_INVALID_ID );
             const char * pReason = NULL;

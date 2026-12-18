@@ -276,11 +276,11 @@ typedef ABC_INT64_T iword;
 #define ABC_PRT(a,t)    (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%9.2f sec\n", 1.0*((double)(t))/((double)CLOCKS_PER_SEC)))
 #define ABC_PRTr(a,t)   (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%9.2f sec\r", 1.0*((double)(t))/((double)CLOCKS_PER_SEC)))
 #define ABC_PRTn(a,t)   (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%9.2f sec  ", 1.0*((double)(t))/((double)CLOCKS_PER_SEC)))
-#define ABC_PRTP(a,t,T) (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%9.2f sec (%6.2f %%)\n", 1.0*((double)(t))/((double)CLOCKS_PER_SEC), ((double)(T))? 100.0*((double)(t))/((double)(T)) : 0.0))
+#define ABC_PRTP(a,t,T) (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%9.2f sec (%6.2f %%)\n", 1.0*((double)(t))/((double)CLOCKS_PER_SEC), ((double)(T) != 0.0)? 100.0*((double)(t))/((double)(T)) : 0.0))
 #define ABC_PRM(a,f)    (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%10.3f MB\n",    1.0*((double)(f))/(1<<20)))
 #define ABC_PRMr(a,f)   (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%10.3f MB\r",    1.0*((double)(f))/(1<<20)))
 #define ABC_PRMn(a,f)   (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%10.3f MB  ",    1.0*((double)(f))/(1<<20)))
-#define ABC_PRMP(a,f,F) (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%10.3f MB (%6.2f %%)\n",  (1.0*((double)(f))/(1<<20)), (((double)(F))? 100.0*((double)(f))/((double)(F)) : 0.0) ) )
+#define ABC_PRMP(a,f,F) (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%10.3f MB (%6.2f %%)\n",  (1.0*((double)(f))/(1<<20)), (((double)(F) != 0.0)? 100.0*((double)(f))/((double)(F)) : 0.0) ) )
 
 #define ABC_ALLOC(type, num)     ((type *) malloc(sizeof(type) * (size_t)(num)))
 #define ABC_CALLOC(type, num)    ((type *) calloc((size_t)(num), sizeof(type)))
@@ -313,7 +313,21 @@ static inline int      Abc_Base2LogW( word n )                { int r; if ( n < 
 static inline int      Abc_Base10LogW( word n )               { int r; if ( n < 2 ) return (int)n; for ( r = 0, n--; n; n /= 10, r++ ) {}; return r; }
 static inline int      Abc_Base16LogW( word n )               { int r; if ( n < 2 ) return (int)n; for ( r = 0, n--; n; n /= 16, r++ ) {}; return r; }
 static inline char *   Abc_UtilStrsav( char * s )             { return s ? strcpy(ABC_ALLOC(char, strlen(s)+1), s) : NULL;  }
-static inline char *   Abc_UtilStrsavTwo( char * s, char * a ){ char * r; if (!a) return Abc_UtilStrsav(s); r = ABC_ALLOC(char, strlen(s)+strlen(a)+1); snprintf(r, strlen(s)+strlen(a)+1, "%s%s", s, a ); return r; }
+static inline char *   Abc_UtilStrsavTwo( char * s, char * a )
+{
+    size_t n, m;
+    char * r;
+    if ( !s || !a ) return Abc_UtilStrsav(s);
+    n = strlen(s);
+    m = strlen(a);
+    r = ABC_ALLOC(char, n + m + 1);
+    if ( r )
+    {
+        memcpy(r, s, n);
+        memcpy(r + n, a, m + 1);
+    }
+    return r;
+}
 static inline char *   Abc_UtilStrsavNum( char * s, int n )   { char * r; if (!s) return NULL;              r = ABC_ALLOC(char, strlen(s)+12+1);        snprintf(r, strlen(s)+12+1, "%s%d", s, n ); return r; }
 static inline char *   Abc_UtilStrtok( char * s, const char * d, char ** pSave )
 {
@@ -339,9 +353,9 @@ static inline int      Abc_Bit6WordNum( int nBits )           { return (nBits>>6
 static inline int      Abc_TruthByteNum( int nVars )          { return nVars <= 3 ? 1 : (1 << (nVars - 3));                 }
 static inline int      Abc_TruthWordNum( int nVars )          { return nVars <= 5 ? 1 : (1 << (nVars - 5));                 }
 static inline int      Abc_Truth6WordNum( int nVars )         { return nVars <= 6 ? 1 : (1 << (nVars - 6));                 }
-static inline int      Abc_InfoHasBit( unsigned * p, int i )  { return (p[(i)>>5] & (unsigned)(1<<((i) & 31))) > 0;         }
-static inline void     Abc_InfoSetBit( unsigned * p, int i )  { p[(i)>>5] |= (unsigned)(1<<((i) & 31));                     }
-static inline void     Abc_InfoXorBit( unsigned * p, int i )  { p[(i)>>5] ^= (unsigned)(1<<((i) & 31));                     }
+static inline int      Abc_InfoHasBit( unsigned * p, int i )  { return (p[(i)>>5] & (1u<<((i) & 31))) > 0;                }
+static inline void     Abc_InfoSetBit( unsigned * p, int i )  { p[(i)>>5] |= (1u<<((i) & 31));                            }
+static inline void     Abc_InfoXorBit( unsigned * p, int i )  { p[(i)>>5] ^= (1u<<((i) & 31));                            }
 static inline unsigned Abc_InfoMask( int nVar )               { return (~(unsigned)0) >> (32-nVar);                         }
 
 static inline int      Abc_Var2Lit( int Var, int c )          { assert(Var >= 0 && !(c >> 1)); return Var + Var + c;        }
@@ -370,7 +384,7 @@ static inline int      Abc_Lit2Att4( int Lit )                { assert(Lit >= 0)
 
 typedef ABC_INT64_T abctime;
 // counting wall time
-static inline abctime Abc_Clock()
+static inline abctime Abc_Clock(void)
 {
 #if defined(__APPLE__) && defined(__MACH__)
   #define APPLE_MACH (__APPLE__ & __MACH__)
@@ -390,7 +404,7 @@ static inline abctime Abc_Clock()
 }
 // Returns monotonic wall-clock time in nanoseconds.  The dynamic SRM
 // heuristics use this to compare rebuild and reuse costs.
-static inline abctime Abc_ClockHr()
+static inline abctime Abc_ClockHr(void)
 {
 #if defined(CLOCK_MONOTONIC)
     struct timespec ts;
@@ -402,7 +416,7 @@ static inline abctime Abc_ClockHr()
 #endif
 }
 // counting thread time
-static inline abctime Abc_ThreadClock()
+static inline abctime Abc_ThreadClock(void)
 {
 #if defined(__APPLE__) && defined(__MACH__)
   #define APPLE_MACH (__APPLE__ & __MACH__)
@@ -455,7 +469,7 @@ extern char * nsprintf(const char* format, ...);
 
 static inline void Abc_Print( int level, const char * format, ... )
 {
-    extern ABC_DLL int Abc_FrameIsBridgeMode();
+    extern ABC_DLL int Abc_FrameIsBridgeMode(void);
     va_list args;
     extern unsigned enable_dbg_outs;  
     if ( !enable_dbg_outs )
@@ -530,16 +544,19 @@ static inline void Abc_PrintInt( int i )
 
 static inline void Abc_PrintTime( int level, const char * pStr, abctime time )
 {
+    (void)level;
     ABC_PRT( pStr, time );
 }
 
 static inline void Abc_PrintTimeP( int level, const char * pStr, abctime time, abctime Time )
 {
+    (void)level;
     ABC_PRTP( pStr, time, Time );
 }
 
 static inline void Abc_PrintMemoryP( int level, const char * pStr, int mem, int Mem )
 {
+    (void)level;
     ABC_PRMP( pStr, mem, Mem );
 }
 
@@ -580,15 +597,16 @@ static inline void * Abc_FileReadContents( char * pFileName, int * pnFileSize )
         return NULL;
     // get the file size, in bytes
     fseek( pFile, 0, SEEK_END );
-    nFileSize = ftell( pFile );
+    nFileSize = (int)ftell( pFile );
     if ( pnFileSize )
         *pnFileSize = nFileSize;
     rewind( pFile );
     // load the contents of the file into memory
     pBuffer = ABC_ALLOC( char, nFileSize + 32 );
-    RetValue = fread( pBuffer, 1, nFileSize, pFile );
+    RetValue = (int)fread( pBuffer, 1, (size_t)nFileSize, pFile );
     memset( pBuffer + nFileSize, 0, 32 );
     assert( RetValue == nFileSize );
+    (void)RetValue;
     fclose( pFile );
     return (void *)pBuffer;
 }
@@ -599,7 +617,7 @@ static inline void Abc_ReverseOrder( int * pA, int nA )
         ABC_SWAP( int, pA[i], pA[nA-1-i] );
 }
 
-static inline const char * Abc_GetTmpDir()
+static inline const char * Abc_GetTmpDir(void)
 {
     const char * s;
 #if defined(_MSC_VER) || defined(__MINGW32__)

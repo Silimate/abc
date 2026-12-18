@@ -48,6 +48,7 @@ static inline void sn_check_error(sn_check_ctx_t* ctx, const sn_module_t* module
 {
     va_list args;
     ctx->errors++;
+    if (!ctx->out) return;
     fprintf(ctx->out, "SN check failed");
     if (module)
         fprintf(ctx->out, " in module \"%s\"", sn_check_module_name(module));
@@ -96,6 +97,7 @@ static inline bool sn_check_name_is_emittable(const char* name)
 
 static inline int sn_check_fixed_fanin_count(sn_obj_type_t type)
 {
+    if (type == SN_FA) return 3;
     if (type == SN_PI || type == SN_CONST0 || type == SN_CONST1 || type == SN_CONST)
         return 0;
     if (type == SN_PO || type == SN_BUF || type == SN_FAN || type == SN_REG_OUT || type == SN_MEM_OUT ||
@@ -137,6 +139,12 @@ static inline bool sn_check_module_core(sn_check_ctx_t* ctx, const sn_module_t* 
              module->name);
     SN_CHECK(ctx, module, SN_INVALID_ID, (module->flags & ~SN_MODULE_ALL_FLAGS) == 0,
              "module flags 0x%x contain unsupported bits", module->flags);
+    SN_CHECK(ctx, module, SN_INVALID_ID,
+             !(module->flags & SN_MODULE_BLACKBOX) || !(module->flags & SN_MODULE_PRIMITIVE),
+             "a behavioral primitive cannot also be a blackbox");
+    SN_CHECK(ctx, module, SN_INVALID_ID,
+             !(module->flags & SN_MODULE_PRIMITIVE) || !module->type_objects[SN_INST].size,
+             "a behavioral primitive must be a leaf module");
     if (module->name < design->names.names.size)
     {
         const char* module_name = sn_name_get(&design->names, module->name);
@@ -187,7 +195,7 @@ static inline bool sn_check_module_core(sn_check_ctx_t* ctx, const sn_module_t* 
         uint32_t name_id = sn_vec_at(uint32_t, &module->name_ids, object);
         bool type_valid = type > SN_NONE && type < SN_OBJ_TYPE_COUNT;
         SN_CHECK(ctx, module, object, type_valid, "object type %u is invalid", (unsigned)type);
-        SN_CHECK(ctx, module, object, (packed_width >> 1) != 0 || type == SN_INST || type == SN_GATE,
+        SN_CHECK(ctx, module, object, (packed_width >> 1) != 0 || sn_obj_type_has_outputs(type),
                  "object width is zero (only structural multi-output owners may have zero width)");
         SN_CHECK(ctx, module, object, stored_offset == offset, "fanin offset %u should be %zu", stored_offset, offset);
         SN_CHECK(ctx, module, object, offset <= module->fanins.size && count <= module->fanins.size - offset,
@@ -513,8 +521,12 @@ static inline void sn_check_instances(sn_check_ctx_t* ctx, const sn_module_t* mo
                                : SN_INVALID_ID;
         SN_CHECK(ctx, module, fan, inst < fan && inst < object_count &&
                      (sn_vec_at(sn_obj_type_t, &module->obj_types, inst) == SN_INST ||
-                      sn_vec_at(sn_obj_type_t, &module->obj_types, inst) == SN_GATE),
-                 "FAN fanin %u is not an earlier instance or gate", inst);
+                      sn_vec_at(sn_obj_type_t, &module->obj_types, inst) == SN_GATE ||
+                      sn_vec_at(sn_obj_type_t, &module->obj_types, inst) == SN_FA),
+                 "FAN fanin %u is not an earlier multi-output owner", inst);
+        if (inst < object_count && inst < fan && sn_obj_type(module, inst) == SN_FA)
+            SN_CHECK(ctx, module, fan, fan - inst <= 2,
+                     "FAN is outside its full-adder's adjacent output block");
         if (inst < object_count && inst < fan && sn_vec_at(sn_obj_type_t, &module->obj_types, inst) == SN_GATE)
         {
             uint32_t outputs = sn_gate_output_count(module, inst);
@@ -539,6 +551,24 @@ static inline void sn_check_instances(sn_check_ctx_t* ctx, const sn_module_t* mo
 
 static inline void sn_check_special_objects(sn_check_ctx_t* ctx, const sn_module_t* module)
 {
+    for (size_t i = 0; i < module->type_objects[SN_FA].size; ++i) {
+        sn_obj_id_t fa = sn_vec_at(sn_obj_id_t, &module->type_objects[SN_FA], i);
+        uint32_t w = sn_obj_width(module, sn_obj_fanin(module, fa, 0));
+        SN_CHECK(ctx, module, fa, sn_obj_width(module, fa) == 0 && !sn_obj_is_signed(module, fa),
+                 "full-adder owner must have zero unsigned structural width");
+        for (uint32_t k = 0; k < 3; ++k) {
+            sn_obj_id_t f = sn_obj_fanin(module, fa, k);
+            SN_CHECK(ctx, module, fa, w && sn_obj_width(module, f) == w && !sn_obj_is_signed(module, f),
+                     "full-adder inputs must have equal nonzero unsigned widths");
+        }
+        for (uint32_t k = 1; k <= 2; ++k) {
+            sn_obj_id_t f = fa + k;
+            SN_CHECK(ctx, module, fa, f < module->obj_types.size && sn_obj_type(module, f) == SN_FAN &&
+                     sn_obj_fanin_count(module, f) == 1 && sn_obj_fanin(module, f, 0) == fa &&
+                     sn_obj_width(module, f) == w && !sn_obj_is_signed(module, f),
+                     "full-adder output %u must be an adjacent unsigned FAN matching its input width", k - 1);
+        }
+    }
     size_t object_count = module->obj_types.size;
     for (size_t i = 0; i < module->type_objects[SN_REG_OUT].size; i++)
     {
@@ -589,10 +619,16 @@ static inline void sn_check_special_objects(sn_check_ctx_t* ctx, const sn_module
         if (value < object_count)
         {
             uint32_t source_width = sn_vec_at(uint32_t, &module->width_signed, value) >> 1;
+            sn_name_id_t id = sn_obj_name_id(module, value);
+            const char* name = id < module->design->names.names.size ? sn_name_get(&module->design->names, id) : NULL;
             SN_CHECK(ctx, module, object, left < source_width,
-                     "slice left index %lld is outside source width %u", (long long)left, source_width);
+                     "slice left index %lld is outside source width %u (source object %u, type %d, name \"%s\")",
+                     (long long)left, source_width, (unsigned)value, (int)sn_obj_type(module, value),
+                     name ? name : "");
             SN_CHECK(ctx, module, object, right >= 0 && right < source_width,
-                     "slice right index %lld is outside source width %u", (long long)right, source_width);
+                     "slice right index %lld is outside source width %u (source object %u, type %d, name \"%s\")",
+                     (long long)right, source_width, (unsigned)value, (int)sn_obj_type(module, value),
+                     name ? name : "");
         }
     }
     const sn_obj_type_t const_types[] = {SN_CONST0, SN_CONST1, SN_CONST};
@@ -1390,9 +1426,36 @@ static inline void sn_check_constant_table(sn_check_ctx_t* ctx, const sn_design_
     free(seen);
 }
 
-static inline bool sn_design_check(const sn_design_t* design, FILE* out, bool verbose)
+// Checks module contents without rescanning shared design tables.
+static inline void sn_check_module_contents(sn_check_ctx_t* ctx, const sn_module_t* module)
 {
-    sn_check_ctx_t ctx = {out ? out : stderr, 0, 0, 0, verbose};
+    size_t before = ctx->errors;
+    if (!sn_check_module_core(ctx,module) || ctx->errors != before) return;
+    sn_check_pairs(ctx,module,SN_REG_OUT,SN_REG_IN,SN_PAIR_OUT_IN_SLOT);
+    sn_check_pairs(ctx,module,SN_MEM_OUT,SN_MEM_IN,SN_PAIR_OUT_IN_SLOT);
+    sn_check_pairs(ctx,module,SN_LOOP_OUT,SN_LOOP_IN,SN_PAIR_OUT_IN_SLOT);
+    sn_check_memories(ctx,module);
+    sn_check_instances(ctx,module);
+    sn_check_special_objects(ctx,module);
+    sn_check_operator_shapes(ctx,module);
+    sn_check_auxiliary_storage(ctx,module);
+    sn_check_topology(ctx,module);
+    sn_check_primitive(ctx,module);
+}
+
+// Checks one module in an already validated owning design.
+static inline bool sn_module_check_local(const sn_module_t* module, FILE* out)
+{
+    sn_check_ctx_t ctx = {out, 0, 0, 0, false};
+    if (!module || !module->design) return false;
+    sn_check_module_contents(&ctx,module);
+    return ctx.errors == 0;
+}
+
+// Checks the full design with optional diagnostic output.
+static inline bool sn_design_check_output(const sn_design_t* design, FILE* out, bool verbose)
+{
+    sn_check_ctx_t ctx = {out, 0, 0, 0, verbose && out != NULL};
     bool safe = design != NULL;
     SN_CHECK(&ctx, NULL, SN_INVALID_ID, design != NULL, "null design pointer");
     if (!safe)
@@ -1421,7 +1484,7 @@ static inline bool sn_design_check(const sn_design_t* design, FILE* out, bool ve
         SN_CHECK(&ctx, NULL, SN_INVALID_ID, name != NULL, "name %zu has a null string", i);
         if (name)
             SN_CHECK(&ctx, NULL, SN_INVALID_ID, sn_check_name_is_emittable(name),
-                     "name %zu cannot be emitted losslessly as a Verilog identifier", i);
+                     "name %zu (\"%s\") cannot be emitted losslessly as a Verilog identifier", i, name);
     }
     uint8_t* name_seen = design->names.names.size ? (uint8_t*)calloc(design->names.names.size, 1) : NULL;
     SN_CHECK(&ctx, NULL, SN_INVALID_ID, design->names.names.size == 0 || name_seen != NULL,
@@ -1478,26 +1541,12 @@ static inline bool sn_design_check(const sn_design_t* design, FILE* out, bool ve
                     module_name_owners[module->name] = id;
             }
         }
-        size_t before_core = ctx.errors;
-        if (module && module->design == design && sn_check_module_core(&ctx, module) && ctx.errors == before_core)
-        {
-            // Per-object metadata lives in obj_data, checked with the core
-            // vectors above; there are no separate type-metadata vectors.
-            sn_check_pairs(&ctx, module, SN_REG_OUT, SN_REG_IN, SN_PAIR_OUT_IN_SLOT);
-            sn_check_pairs(&ctx, module, SN_MEM_OUT, SN_MEM_IN, SN_PAIR_OUT_IN_SLOT);
-            sn_check_pairs(&ctx, module, SN_LOOP_OUT, SN_LOOP_IN, SN_PAIR_OUT_IN_SLOT);
-            sn_check_memories(&ctx, module);
-            sn_check_instances(&ctx, module);
-            sn_check_special_objects(&ctx, module);
-            sn_check_operator_shapes(&ctx, module);
-            sn_check_auxiliary_storage(&ctx, module);
-            sn_check_topology(&ctx, module);
-            sn_check_primitive(&ctx, module);
-        }
+        if (module && module->design == design)
+            sn_check_module_contents(&ctx,module);
         ctx.modules++;
         if (module)
             ctx.objects += module->obj_types.size;
-        if (verbose)
+        if (ctx.verbose)
             fprintf(ctx.out, "SN check: module \"%s\": %zu object(s), %zu error(s).\n",
                     sn_check_module_name(module), module ? module->obj_types.size : 0, ctx.errors - before);
     }
@@ -1514,10 +1563,16 @@ static inline bool sn_design_check(const sn_design_t* design, FILE* out, bool ve
             free(states);
         }
     }
-    if (verbose || ctx.errors)
+    if (ctx.out && (ctx.verbose || ctx.errors))
         fprintf(ctx.out, "SN check: %zu module(s), %zu object(s), %zu error(s).\n", ctx.modules, ctx.objects,
                 ctx.errors);
     return ctx.errors == 0;
+}
+
+// Preserves the public checker default of reporting to stderr.
+static inline bool sn_design_check(const sn_design_t* design, FILE* out, bool verbose)
+{
+    return sn_design_check_output(design,out ? out : stderr,verbose);
 }
 
 // Binary input is external data. Decode its byte-level representation first, then run the same non-aborting

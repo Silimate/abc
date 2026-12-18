@@ -1,5 +1,4 @@
-SRC +=    src/base/abci/abc.c \
-    src/base/abci/abcAttach.c \
+SRC +=    src/base/abci/abcAttach.c \
     src/base/abci/abcAuto.c \
     src/base/abci/abcBalance.c \
     src/base/abci/abcBidec.c \
@@ -9,6 +8,7 @@ SRC +=    src/base/abci/abc.c \
     src/base/abci/abcCascade.c \
     src/base/abci/abcCollapse.c \
     src/base/abci/abcCut.c \
+    src/base/abci/abcDaomap.c \
     src/base/abci/abcDar.c \
     src/base/abci/abcDebug.c \
     src/base/abci/abcDec.c \
@@ -20,8 +20,11 @@ SRC +=    src/base/abci/abc.c \
     src/base/abci/abcEco.c \
     src/base/abci/abcExact.c \
     src/base/abci/abcExtract.c \
+    src/base/abci/abcLutAbsorb.c \
+    src/base/abci/abcLutResyn.c \
     src/base/abci/abcFraig.c \
     src/base/abci/abcFx.c \
+    src/base/abci/abcFx2.c \
     src/base/abci/abcFxu.c \
     src/base/abci/abcGen.c \
     src/base/abci/abcHaig.c \
