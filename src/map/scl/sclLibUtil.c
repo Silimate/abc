@@ -1123,13 +1123,6 @@ void Abc_SclInstallGenlib( void * pScl, float SlewInit, float Gain, int fUseAll,
     Vec_Str_t * vStr, * vStr2;
     float Slew = (SlewInit == 0) ? Abc_SclComputeAverageSlew(p) : SlewInit;
     int RetValue, nGateCount = SC_LibCellNum(p);
-    // mapping needs more cells, which "read_lib -m" may still add
-    if ( Abc_SclLibClassNum(p) < 3 )
-    {
-        printf( "Library with only %d cell classes cannot be used for mapping.\n", Abc_SclLibClassNum(p) );
-        Mio_UpdateGenlib( NULL );
-        return;
-    }
     if ( Gain == 0 )
         vStr = Abc_SclProduceGenlibStrSimple(p);
     else

@@ -29,7 +29,7 @@ cell() {
     echo "} }"
 }
 
-# lib FILE: a library with the cells on stdin
+# lib NAME: a library with the cells on stdin
 lib() {
     { echo "library ($1) { time_unit : \"1ps\"; capacitive_load_unit (1, ff); nom_voltage : 1;"
       echo "lu_table_template (t) { variable_1 : input_net_transition;"
@@ -39,11 +39,12 @@ lib() {
 }
 
 { cell INV "!A" A; cell BUF "A" A; } | lib invbuf
-{ cell NAND2 "!(A*B)" A B; cell NOR2 "!(A+B)" A B; cell AOI21 "!((A*B)+C)" A B C; } | lib gates
+{ echo 'default_wire_load : "W"; wire_load ("W") { capacitance : 1; slope : 1; }'
+  cell NAND2 "!(A*B)" A B; cell NOR2 "!(A+B)" A B; cell AOI21 "!((A*B)+C)" A B C; } | lib gates
+{ cell TIEH 1; cell TIEL 0; } | lib ties
 echo 'cell (DFF) { ff (IQ, IQN) { clocked_on : "C"; next_state : "D"; }
       pin (C) { direction : input; } pin (D) { direction : input; }
       pin (Q) { direction : output; function : "IQ"; } }' | lib flops
-{ cat "$TMP/invbuf.lib" | sed '1,3d;$d'; cat "$TMP/gates.lib" | sed '1,3d;$d'; } | lib all
 
 # a & !b & !c needs an inverter with these cells
 cat > "$TMP/in.blif" <<'BLIF'
@@ -94,19 +95,37 @@ stops() {
     echo "PASS: $1"
 }
 
-for order in "gates invbuf flops" "invbuf gates flops" "flops invbuf gates" "invbuf flops gates"; do
-    maps "read_lib -m: $order" "$(read_libs $order)"
-    maps "write_scl, read_scl: $order" "$(read_libs $order) write_scl $TMP/m.scl; read_scl $TMP/m.scl;"
+for order in "gates invbuf flops ties" "invbuf gates flops ties" "flops ties invbuf gates" \
+             "ties flops gates invbuf"; do
+    maps "$order" "$(read_libs $order)"
 done
 
-stops "no inverter" "read_lib -X INV $TMP/all.lib;" "cannot find inverter gate"
-for small in invbuf flops; do
+for small in invbuf flops ties; do
     stops "only $small" "$(read_libs $small)" "library is not available"
-    stops "only $small, read_scl" "$(read_libs $small) write_scl $TMP/m.scl; read_scl $TMP/m.scl;" \
-        "library is not available"
-    # the gates of the library it replaces must not stay
-    stops "only $small, after a full library" "$(read_libs all) $(read_libs $small)" \
-        "library is not available"
 done
+stops "no inverter" "$(read_libs gates) read_lib -m -X INV $TMP/invbuf.lib;" \
+    "cannot find inverter gate"
+
+# "&nf" maps a copy of a network with boxes, and must leave the network whole when it stops
+out=$(printf '%s\n' "read_lib $TMP/gates.lib" "read_lib -m -X INV $TMP/invbuf.lib" \
+    "&r $(dirname "$0")/box_choices.xaig" "&nf" "&ps" | "$ABC" 2>&1) || fail "no inverter, boxes: crashed"
+echo "$out" | grep -q "box = 1" || { echo "$out" >&2; fail "no inverter, boxes: lost the boxes"; }
+echo "PASS: no inverter, boxes"
+
+# cells COMMANDS: the cells of the library that these commands leave
+cells() { run "$1 write_lib $TMP/w.lib"; grep -o "cell([A-Z0-9]*)" "$TMP/w.lib" | sort | tr -d '\n'; }
+
+# without -m a file starts over, so nothing before it may be merged into the next one
+want=$(cells "$(read_libs gates ties)")
+[ "$(cells "read_lib $TMP/invbuf.lib; $(read_libs gates ties)")" = "$want" ] || fail "small file, starting over"
+[ "$(cells "$(read_libs gates invbuf) $(read_libs ties gates)")" = "$want" ] || fail "full library, starting over"
+run "$(read_libs gates) write_scl $TMP/gates.scl"
+[ "$(cells "$(read_libs invbuf) read_scl $TMP/gates.scl; read_lib -m $TMP/ties.lib;")" = "$want" ] || fail "read_scl, starting over"
+echo "PASS: starting over"
+
+# a file with no cells to map to must not hide the wire loads of the next one
+run "$(read_libs flops gates invbuf) write_lib $TMP/w.lib"
+grep -q 'default_wire_load : "W"' "$TMP/w.lib" || fail "wire loads lost"
+echo "PASS: wire loads"
 
 echo "All regression tests passed."

@@ -129,6 +129,7 @@ void Scl_Init( Abc_Frame_t * pAbc )
 void Scl_End( Abc_Frame_t * pAbc )
 {
     Abc_SclLoad( NULL, (SC_Lib **)&pAbc->pLibScl );
+    Abc_SclLoad( NULL, (SC_Lib **)&pAbc->pLibSclSmall );
     Scl_ConUpdateMan( pAbc, NULL );
 }
 
@@ -291,8 +292,8 @@ int Scl_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
     else if ( argc == globalUtilOptind + 1 ) { // expecting one file
         SC_Lib * pLib1 = Scl_ReadLibraryFile( pAbc, argv[globalUtilOptind], fVerbose, fVeryVerbose, dont_use, fSkipMultiOuts );
 
-        SC_Lib * pLib_ext = (SC_Lib *)pAbc->pLibScl;
-        if ( fMerge && pLib_ext != NULL && pLib1 != NULL ) {
+        SC_Lib * pLib_ext = (SC_Lib *)(pAbc->pLibSclSmall ? pAbc->pLibSclSmall : pAbc->pLibScl);
+        if ( fMerge && pLib_ext != NULL && SC_LibCellNum(pLib_ext) > 0 && pLib1 != NULL ) {
             pLib = Abc_SclMergeLibraries( pLib_ext, pLib1, fUsePrefix );
             if (pLib1) Abc_SclLibFree(pLib1);
         } else {
@@ -306,6 +307,13 @@ int Scl_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
     }
     if ( pLib == NULL )    
         return 1;
+    if ( Abc_SclLibClassNum(pLib) < 3 )
+    {
+        fprintf( pAbc->Err, "Library with only %d cell classes cannot be used by itself.\n", Abc_SclLibClassNum(pLib) );
+        Abc_SclLoad( pLib, (SC_Lib **)&pAbc->pLibSclSmall );
+        return 0;
+    }
+    Abc_SclLoad( NULL, (SC_Lib **)&pAbc->pLibSclSmall );
     Abc_SclLoad( pLib, (SC_Lib **)&pAbc->pLibScl );
     // convert the library if needed
     if ( fShortNames )
@@ -606,6 +614,7 @@ int Scl_CommandReadScl( Abc_Frame_t * pAbc, int argc, char ** argv )
         fprintf( pAbc->Err, "Reading SCL library from file \"%s\" has failed. \n", pFileName );
         return 1;
     }
+    Abc_SclLoad( NULL, (SC_Lib **)&pAbc->pLibSclSmall );
     Abc_SclLoad( pLib, (SC_Lib **)&pAbc->pLibScl );
     if ( fDump )
         Abc_SclWriteLiberty( Extra_FileNameGenericAppend(pFileName, "_temp.lib"), (SC_Lib *)pAbc->pLibScl );

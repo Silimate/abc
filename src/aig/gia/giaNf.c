@@ -2939,17 +2939,13 @@ Gia_Man_t * Nf_ManPerformMapping( Gia_Man_t * p, Jf_Par_t * pPars )
         p = pNew;
         // mapping
         pNew = Nf_ManPerformMappingInt( p, pPars );
-        if ( pNew == NULL )
-        {
-            Gia_ManTransferTiming( pOld, p );
-            Gia_ManStop( p );
-            return NULL;
-        }
         if ( pNew != p )
         {
-            Gia_ManTransferTiming( pNew, p );
+            Gia_ManTransferTiming( pNew ? pNew : pOld, p );
             Gia_ManStop( p );
         }
+        if ( pNew == NULL )
+            return NULL;
         // normalize
         pNew = Gia_ManDupNormalize( p = pNew, 0 );
         Gia_ManTransferCellMapping( pNew, p );
