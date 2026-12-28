@@ -66,9 +66,11 @@ read_libs() {
 
 MAPPERS=("map" "amap" "&get -n; &nf; &put")
 
-# run COMMANDS: sets out, and fails if ABC crashed
+# run COMMANDS: sets out, and fails if ABC crashed. ABC exits 0 when a command fails, so the files
+# that a case checks must not be left over from an earlier one.
 run() {
     local status=0
+    rm -f "$TMP/out.v" "$TMP/w.lib"
     out=$("$ABC" -q "$1" 2>&1) || status=$?
     [ "$status" -lt 128 ] || { echo "$out" >&2; fail "crashed ($status): $1"; }
 }
