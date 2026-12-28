@@ -2929,7 +2929,7 @@ void Gia_ManTransferCellMapping( Gia_Man_t * p, Gia_Man_t * pGia )
 }
 Gia_Man_t * Nf_ManPerformMapping( Gia_Man_t * p, Jf_Par_t * pPars )
 {
-    Gia_Man_t * pNew;
+    Gia_Man_t * pNew, * pOld = p;
     if ( p->pManTime && Tim_ManBoxNum((Tim_Man_t*)p->pManTime) && Gia_ManIsNormalized(p) )
     {
         pNew = Gia_ManDupUnnormalize( p );
@@ -2939,6 +2939,12 @@ Gia_Man_t * Nf_ManPerformMapping( Gia_Man_t * p, Jf_Par_t * pPars )
         p = pNew;
         // mapping
         pNew = Nf_ManPerformMappingInt( p, pPars );
+        if ( pNew == NULL )
+        {
+            Gia_ManTransferTiming( pOld, p );
+            Gia_ManStop( p );
+            return NULL;
+        }
         if ( pNew != p )
         {
             Gia_ManTransferTiming( pNew, p );
@@ -2954,6 +2960,8 @@ Gia_Man_t * Nf_ManPerformMapping( Gia_Man_t * p, Jf_Par_t * pPars )
     else 
     {
         pNew = Nf_ManPerformMappingInt( p, pPars );
+        if ( pNew == NULL )
+            return NULL;
         Gia_ManTransferTiming( pNew, p );
         //Gia_ManCellMappingVerify( pNew );
         // remove choices after mapping

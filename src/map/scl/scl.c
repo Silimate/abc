@@ -306,12 +306,6 @@ int Scl_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
     }
     if ( pLib == NULL )    
         return 1;
-    if ( Abc_SclLibClassNum(pLib) < 3 )
-    {
-        fprintf( pAbc->Err, "Library with only %d cell classes cannot be used.\n", Abc_SclLibClassNum(pLib) );
-        Abc_SclLibFree(pLib);
-        return 0;
-    }
     Abc_SclLoad( pLib, (SC_Lib **)&pAbc->pLibScl );
     // convert the library if needed
     if ( fShortNames )
