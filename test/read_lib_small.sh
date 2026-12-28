@@ -123,9 +123,11 @@ run "$(read_libs gates) write_scl $TMP/gates.scl"
 [ "$(cells "$(read_libs invbuf) read_scl $TMP/gates.scl; read_lib -m $TMP/ties.lib;")" = "$want" ] || fail "read_scl, starting over"
 echo "PASS: starting over"
 
-# a file with no cells to map to must not hide the wire loads of the next one
-run "$(read_libs flops gates invbuf) write_lib $TMP/w.lib"
-grep -q 'default_wire_load : "W"' "$TMP/w.lib" || fail "wire loads lost"
+# a small file must not hide the wire loads of the first full one
+for order in "flops gates invbuf" "invbuf gates" "ties gates invbuf"; do
+    run "$(read_libs $order) write_lib $TMP/w.lib"
+    grep -q 'default_wire_load : "W"' "$TMP/w.lib" || fail "wire loads lost: $order"
+done
 echo "PASS: wire loads"
 
 echo "All regression tests passed."

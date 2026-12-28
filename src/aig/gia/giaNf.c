@@ -2941,6 +2941,7 @@ Gia_Man_t * Nf_ManPerformMapping( Gia_Man_t * p, Jf_Par_t * pPars )
         pNew = Nf_ManPerformMappingInt( p, pPars );
         if ( pNew != p )
         {
+            // if mapping failed, the caller's AIG gets its timing back
             Gia_ManTransferTiming( pNew ? pNew : pOld, p );
             Gia_ManStop( p );
         }

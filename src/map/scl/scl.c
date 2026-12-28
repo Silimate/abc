@@ -292,8 +292,12 @@ int Scl_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
     else if ( argc == globalUtilOptind + 1 ) { // expecting one file
         SC_Lib * pLib1 = Scl_ReadLibraryFile( pAbc, argv[globalUtilOptind], fVerbose, fVeryVerbose, dont_use, fSkipMultiOuts );
 
-        SC_Lib * pLib_ext = (SC_Lib *)(pAbc->pLibSclSmall ? pAbc->pLibSclSmall : pAbc->pLibScl);
-        if ( fMerge && pLib_ext != NULL && SC_LibCellNum(pLib_ext) > 0 && pLib1 != NULL ) {
+        SC_Lib * pLib_ext = (SC_Lib *)pAbc->pLibScl;
+        if ( fMerge && pAbc->pLibSclSmall != NULL && pLib1 != NULL ) {
+            // the merged library has the units and wire loads of the first argument
+            pLib = Abc_SclMergeLibraries( pLib1, (SC_Lib *)pAbc->pLibSclSmall, fUsePrefix );
+            Abc_SclLibFree(pLib1);
+        } else if ( fMerge && pLib_ext != NULL && pLib1 != NULL ) {
             pLib = Abc_SclMergeLibraries( pLib_ext, pLib1, fUsePrefix );
             if (pLib1) Abc_SclLibFree(pLib1);
         } else {
@@ -310,6 +314,7 @@ int Scl_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
     if ( Abc_SclLibClassNum(pLib) < 3 )
     {
         fprintf( pAbc->Err, "Library with only %d cell classes cannot be used by itself.\n", Abc_SclLibClassNum(pLib) );
+        // keep the cells for the next "read_lib -m", out of reach of the mappers
         Abc_SclLoad( pLib, (SC_Lib **)&pAbc->pLibSclSmall );
         return 0;
     }
