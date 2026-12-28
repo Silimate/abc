@@ -2352,6 +2352,9 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
     if ( pAbc->pLibScl )
         Abc_SclLibFree((SC_Lib *)pAbc->pLibScl);
     pAbc->pLibScl = fMixedCorner ? NULL : pScl;
+    if ( pAbc->pLibSclSmall )
+        Abc_SclLibFree((SC_Lib *)pAbc->pLibSclSmall);
+    pAbc->pLibSclSmall = NULL;
     if ( fMixedCorner )
     {
         Abc_SclLibFree(pScl);
