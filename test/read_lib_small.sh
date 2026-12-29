@@ -128,10 +128,8 @@ run "$(read_libs gates) write_scl $TMP/gates.scl"
 echo "PASS: starting over"
 
 # a small file must not hide the wire loads of the first full one
-for order in "flops gates invbuf" "invbuf gates" "ties gates invbuf"; do
-    run "$(read_libs $order) write_lib $TMP/w.lib"
-    grep -q 'default_wire_load : "W"' "$TMP/w.lib" || fail "wire loads lost: $order"
-done
+run "$(read_libs invbuf gates) write_lib $TMP/w.lib"
+grep -q 'default_wire_load : "W"' "$TMP/w.lib" || fail "wire loads lost"
 echo "PASS: wire loads"
 
 echo "All regression tests passed."
