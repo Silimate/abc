@@ -129,6 +129,7 @@ void Scl_Init( Abc_Frame_t * pAbc )
 void Scl_End( Abc_Frame_t * pAbc )
 {
     Abc_SclLoad( NULL, (SC_Lib **)&pAbc->pLibScl );
+    Abc_SclLoad( NULL, (SC_Lib **)&pAbc->pLibSclSmall );
     Scl_ConUpdateMan( pAbc, NULL );
 }
 
@@ -292,7 +293,17 @@ int Scl_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
         SC_Lib * pLib1 = Scl_ReadLibraryFile( pAbc, argv[globalUtilOptind], fVerbose, fVeryVerbose, dont_use, fSkipMultiOuts );
 
         SC_Lib * pLib_ext = (SC_Lib *)pAbc->pLibScl;
-        if ( fMerge && pLib_ext != NULL && pLib1 != NULL ) {
+        if ( fMerge && pAbc->pLibSclSmall != NULL && pLib1 != NULL ) {
+            SC_Lib * pSmall = (SC_Lib *)pAbc->pLibSclSmall;
+            SC_Cell * pCell; int i;
+            // a cell in both files comes from this one, as a merged library cannot repeat a name
+            SC_LibForEachCell( pSmall, pCell, i )
+                if ( !fUsePrefix && Abc_SclCellFind(pLib1, pCell->pName) != -1 )
+                    pCell->unsupp = 1;
+            // the merged library has the units and wire loads of the first argument
+            pLib = Abc_SclMergeLibraries( pLib1, pSmall, fUsePrefix );
+            Abc_SclLibFree(pLib1);
+        } else if ( fMerge && pLib_ext != NULL && pLib1 != NULL ) {
             pLib = Abc_SclMergeLibraries( pLib_ext, pLib1, fUsePrefix );
             if (pLib1) Abc_SclLibFree(pLib1);
         } else {
@@ -308,10 +319,12 @@ int Scl_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
         return 1;
     if ( Abc_SclLibClassNum(pLib) < 3 )
     {
-        fprintf( pAbc->Err, "Library with only %d cell classes cannot be used.\n", Abc_SclLibClassNum(pLib) );
-        Abc_SclLibFree(pLib);
+        fprintf( pAbc->Err, "Library with only %d cell classes cannot be used by itself.\n", Abc_SclLibClassNum(pLib) );
+        // keep the cells for the next "read_lib -m", out of reach of the mappers
+        Abc_SclLoad( pLib, (SC_Lib **)&pAbc->pLibSclSmall );
         return 0;
     }
+    Abc_SclLoad( NULL, (SC_Lib **)&pAbc->pLibSclSmall );
     Abc_SclLoad( pLib, (SC_Lib **)&pAbc->pLibScl );
     // convert the library if needed
     if ( fShortNames )
@@ -612,6 +625,7 @@ int Scl_CommandReadScl( Abc_Frame_t * pAbc, int argc, char ** argv )
         fprintf( pAbc->Err, "Reading SCL library from file \"%s\" has failed. \n", pFileName );
         return 1;
     }
+    Abc_SclLoad( NULL, (SC_Lib **)&pAbc->pLibSclSmall );
     Abc_SclLoad( pLib, (SC_Lib **)&pAbc->pLibScl );
     if ( fDump )
         Abc_SclWriteLiberty( Extra_FileNameGenericAppend(pFileName, "_temp.lib"), (SC_Lib *)pAbc->pLibScl );

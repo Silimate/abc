@@ -113,6 +113,7 @@ struct Abc_Frame_t_
     void *          pLibGen2;      // the current genlib
     void *          pLibSuper;     // the current supergate library
     void *          pLibScl;       // the current Liberty library
+    void *          pLibSclSmall;  // Liberty cells too few to use yet, for "read_lib -m"
     void *          pAbcCon;       // constraint manager
     // timing constraints
     char *          pDrivingCell;  // name of the driving cell

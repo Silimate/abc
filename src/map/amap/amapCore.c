@@ -80,6 +80,11 @@ Vec_Ptr_t * Amap_ManTest( Aig_Man_t * pAig, Amap_Par_t * pPars )
         printf( "Library is not available.\n" );
         return NULL;
     }
+    if ( pLib->pGateInv == NULL )
+    {
+        printf( "Cannot find inverter gate in the current library.\n" );
+        return NULL;
+    }
     p = Amap_ManStart( Aig_ManNodeNum(pAig) );
     p->pPars = pPars;
     p->pLib  = pLib;
