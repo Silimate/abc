@@ -41,6 +41,7 @@ lib() {
 { cell INV "!A" A; cell BUF "A" A; } | lib invbuf
 { echo 'default_wire_load : "W"; wire_load ("W") { capacitance : 1; slope : 1; }'
   cell NAND2 "!(A*B)" A B; cell NOR2 "!(A+B)" A B; cell AOI21 "!((A*B)+C)" A B C; } | lib gates
+{ cell INV "!A" A; cell BUF "A" A; cell NAND2 "!(A*B)" A B; } | lib full
 { cell TIEH 1; cell TIEL 0; } | lib ties
 echo 'cell (DFF) { ff (IQ, IQN) { clocked_on : "C"; next_state : "D"; }
       pin (C) { direction : input; } pin (D) { direction : input; }
@@ -97,8 +98,9 @@ stops() {
     echo "PASS: $1"
 }
 
+# "invbuf" and "full" have the same inverter and buffer
 for order in "gates invbuf flops ties" "invbuf gates flops ties" "flops ties invbuf gates" \
-             "ties flops gates invbuf"; do
+             "ties flops gates invbuf" "invbuf full"; do
     maps "$order" "$(read_libs $order)"
 done
 

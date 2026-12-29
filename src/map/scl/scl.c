@@ -294,8 +294,14 @@ int Scl_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
 
         SC_Lib * pLib_ext = (SC_Lib *)pAbc->pLibScl;
         if ( fMerge && pAbc->pLibSclSmall != NULL && pLib1 != NULL ) {
+            SC_Lib * pSmall = (SC_Lib *)pAbc->pLibSclSmall;
+            SC_Cell * pCell; int i;
+            // a cell in both files comes from this one, as a merged library cannot repeat a name
+            SC_LibForEachCell( pSmall, pCell, i )
+                if ( !fUsePrefix && Abc_SclCellFind(pLib1, pCell->pName) != -1 )
+                    pCell->unsupp = 1;
             // the merged library has the units and wire loads of the first argument
-            pLib = Abc_SclMergeLibraries( pLib1, (SC_Lib *)pAbc->pLibSclSmall, fUsePrefix );
+            pLib = Abc_SclMergeLibraries( pLib1, pSmall, fUsePrefix );
             Abc_SclLibFree(pLib1);
         } else if ( fMerge && pLib_ext != NULL && pLib1 != NULL ) {
             pLib = Abc_SclMergeLibraries( pLib_ext, pLib1, fUsePrefix );
